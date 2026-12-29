@@ -23,6 +23,8 @@ public actor ProtectionActor {
     var deadlineTasks: [UUID: [String: Task<Void, Never>]] = [:]
     /// Generation of each armed deadline's candidate; a deadline only reverts while it still matches (PRD 3.1).
     var deadlineGenerations: [UUID: [String: UInt64]] = [:]
+    /// Units paused after repeated automatic reverts (PRD 5.4); persisted as a rule reason.
+    var pausedUnits: [UUID: Set<String>] = [:]
     var patrolTask: Task<Void, Never>?
     /// True between `startWatching()` and `stopWatching()`; a register while armed with no rules creates the watcher.
     var watchingRequested = false
@@ -83,6 +85,11 @@ public actor ProtectionActor {
         let rules = try store.rules()
         for var record in rules {
             ruleRecords[record.rule.id] = record
+            for reason in record.reasons {
+                if let unit = Self.pausedUnit(fromReason: reason) {
+                    pausedUnits[record.rule.id, default: []].insert(unit)
+                }
+            }
             let units = try store.units(ruleID: record.rule.id)
             var unitMap: [String: UnitRecord] = [:]
             for unit in units {
@@ -141,6 +148,7 @@ public actor ProtectionActor {
         // 2. Unfinished restore operations (PRD 6.1 step 2): record the real outcome, resume only when the
         //    tree still equals the expected old value, otherwise surface a conflict.
         var resumable: [UUID] = []
+        var resumeFromByChange: [UUID: Int] = [:]
         for var op in try store.unfinishedOperations() {
             guard let change = try store.change(id: op.changeID),
                   let rule = ruleRecords[change.ruleID]?.rule,
@@ -186,6 +194,19 @@ public actor ProtectionActor {
                 cancelDeadline(ruleID: change.ruleID, unit: change.unit)
             } else if current.digest == plan.candidateDigest {
                 resumable.append(change.id)
+            } else if op.progress > 0,
+                      op.progress < plan.steps.count,
+                      completedPrefix(
+                          plan: plan,
+                          rule: rule,
+                          unit: change.unit,
+                          baseline: baseline,
+                          stepCount: op.progress
+                      )
+            {
+                // Part of the plan ran before the crash: replay from the verified prefix.
+                resumable.append(change.id)
+                resumeFromByChange[change.id] = op.progress
             } else {
                 op = try await markInterrupted(change, operation: op)
             }
@@ -226,7 +247,8 @@ public actor ProtectionActor {
                 ruleID: change.ruleID,
                 unit: change.unit,
                 changeID: changeID,
-                trigger: "resumed after restart"
+                trigger: "resumed after restart",
+                resumeFrom: resumeFromByChange[changeID] ?? 0
             )
             let now = await clock.now()
             // The abandoned operation is superseded by the new one performRevert just recorded.
@@ -412,6 +434,7 @@ public actor ProtectionActor {
             return
         }
 
+        var openedChanges: [OpenedChange] = []
         for rel in planned.sorted() {
             let exists = unitExists(rule: record.rule, unit: rel)
             let current: Manifest
@@ -453,6 +476,7 @@ public actor ProtectionActor {
             trackers[id, default: [:]][rel] = tracker
             switch transition {
             case .opened(let changeID):
+                let paused = pausedUnits[id]?.contains(rel) == true
                 var newUnitRecord: UnitRecord?
                 try store.withTransaction {
                     if unitRecords[id]?[rel] == nil {
@@ -476,8 +500,8 @@ public actor ProtectionActor {
                             generation: 1,
                             firstSeen: now,
                             deadline: tracker.deadline,
-                            state: .pending,
-                            reason: nil
+                            state: paused ? .conflict : .pending,
+                            reason: paused ? Self.pauseConflictReason : nil
                         )
                     )
                     try store.appendEvent(
@@ -489,11 +513,36 @@ public actor ProtectionActor {
                             result: "ok"
                         )
                     )
+                    if paused {
+                        try store.appendEvent(
+                            EventRecord(
+                                time: now,
+                                ruleID: id,
+                                unit: rel,
+                                kind: "conflict",
+                                result: Self.pauseConflictReason
+                            )
+                        )
+                    }
                 }
                 if let newUnitRecord {
                     unitRecords[id, default: [:]][rel] = newUnitRecord
                 }
-                scheduleDeadline(ruleID: id, unit: rel, changeID: changeID, deadline: tracker.deadline)
+                if paused {
+                    cancelDeadline(ruleID: id, unit: rel)
+                } else {
+                    let diff = ManifestDiff.compare(baseline: tracker.baseline, candidate: current)
+                    openedChanges.append(
+                        OpenedChange(
+                            unit: rel,
+                            changeID: changeID,
+                            deadline: tracker.deadline,
+                            baseline: tracker.baseline,
+                            candidate: current,
+                            diff: diff
+                        )
+                    )
+                }
             case .merged(let changeID, _):
                 guard var changeRecord = try store.change(id: changeID) else {
                     throw GateFSError.storageFailure("active change record missing")
@@ -542,9 +591,66 @@ public actor ProtectionActor {
             }
         }
 
+        // PRD 2.1 / T09: a file removed from one unit and added to another with the same digest looks like a
+        // move. Do not delete the only copy: park both changes as conflicts for the user to review.
+        if openedChanges.count > 1 {
+            var conflicted = Set<UUID>()
+            for removedChange in openedChanges where removedChange.diff.removed > 0 {
+                let removedDigests = Self.fileDigests(
+                    in: removedChange.baseline,
+                    diff: removedChange.diff,
+                    kind: .removed
+                )
+                for addedChange in openedChanges
+                where addedChange.unit != removedChange.unit && addedChange.diff.added > 0 {
+                    let addedDigests = Self.fileDigests(
+                        in: addedChange.candidate,
+                        diff: addedChange.diff,
+                        kind: .added
+                    )
+                    guard !removedDigests.isDisjoint(with: addedDigests) else { continue }
+                    if !conflicted.contains(removedChange.changeID),
+                       let stored = try store.change(id: removedChange.changeID) {
+                        try await markConflict(
+                            stored,
+                            reason: "possible cross-unit move with \(addedChange.unit); re-check to decide"
+                        )
+                        conflicted.insert(removedChange.changeID)
+                    }
+                    if !conflicted.contains(addedChange.changeID),
+                       let stored = try store.change(id: addedChange.changeID) {
+                        try await markConflict(
+                            stored,
+                            reason: "possible cross-unit move with \(removedChange.unit); re-check to decide"
+                        )
+                        conflicted.insert(addedChange.changeID)
+                    }
+                }
+            }
+            for opened in openedChanges where conflicted.contains(opened.changeID) {
+                cancelDeadline(ruleID: id, unit: opened.unit)
+            }
+        }
+        for opened in openedChanges {
+            if let stored = try? store.change(id: opened.changeID), stored.state == .conflict {
+                continue
+            }
+            scheduleDeadline(ruleID: id, unit: opened.unit, changeID: opened.changeID, deadline: opened.deadline)
+        }
+
         record.lastReconcileAt = now
         try store.saveRule(record)
         ruleRecords[id] = record
+    }
+
+    /// One unit change opened during a reconcile pass, used for cross-unit move detection.
+    struct OpenedChange {
+        let unit: String
+        let changeID: UUID
+        let deadline: Date?
+        let baseline: Manifest
+        let candidate: Manifest
+        let diff: ManifestDiff
     }
 
     public func reconcileAll() async throws {
@@ -574,6 +680,7 @@ public actor ProtectionActor {
         }
         // The reconcile closed the change (externally reverted or otherwise resolved): report that outcome.
         guard trackers[record.ruleID]?[record.unit]?.changeID == changeID else {
+            clearPausedUnit(ruleID: record.ruleID, unit: record.unit)
             clearRestoreFailureReasons(ruleID: record.ruleID)
             return try summary(for: updated, rule: rule).summary
         }
@@ -606,6 +713,7 @@ public actor ProtectionActor {
                 result: "ok"
             )
         )
+        clearPausedUnit(ruleID: record.ruleID, unit: record.unit)
         scheduleDeadline(ruleID: record.ruleID, unit: record.unit, changeID: changeID, deadline: newDeadline)
         clearRestoreFailureReasons(ruleID: record.ruleID)
         return try summary(for: pendingRecord, rule: rule).summary
@@ -849,7 +957,7 @@ public actor ProtectionActor {
         try store.manifest(digest: digest) ?? .empty
     }
 
-    private static func appendReason(_ reason: String, to reasons: inout [String]) {
+    static func appendReason(_ reason: String, to reasons: inout [String]) {
         if !reasons.contains(reason) {
             reasons.append(reason)
         }
@@ -924,6 +1032,65 @@ public actor ProtectionActor {
     }
 
     // MARK: - Recovery helpers
+
+    /// True when the steps before `stepCount` are already in their completed state on disk (PRD 6.1 step 2).
+    func completedPrefix(
+        plan: RestorePlan,
+        rule: Rule,
+        unit: String,
+        baseline: Manifest,
+        stepCount: Int
+    ) -> Bool {
+        let unitRoot = revertUnitRoot(rule: rule, unit: unit, baseline: baseline)
+        do {
+            try executor.verifyCompletedSteps(plan, unitRoot: unitRoot, stepCount: stepCount)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Digests of the file entries of `diff` with `kind`, taken from the corresponding manifest.
+    static func fileDigests(in manifest: Manifest, diff: ManifestDiff, kind: ChangeKind) -> Set<String> {
+        var digests = Set<String>()
+        for change in diff.changes where change.kind == kind && !change.isDirectory {
+            if let entry = manifest.entry(at: change.relativePath), entry.kind == .file {
+                digests.insert(entry.digest)
+            }
+        }
+        return digests
+    }
+
+    static let pauseConflictReason = "paused after repeated automatic reverts; re-check to resume"
+
+    static func pausedReason(_ unit: String) -> String {
+        "unit \(unit) paused after repeated automatic reverts"
+    }
+
+    /// Extracts the unit from a persisted pause reason, or nil for any other reason text.
+    static func pausedUnit(fromReason reason: String) -> String? {
+        let prefix = "unit "
+        let suffix = " paused after repeated automatic reverts"
+        guard reason.hasPrefix(prefix), reason.hasSuffix(suffix) else { return nil }
+        let inner = reason.dropFirst(prefix.count).dropLast(suffix.count)
+        // Guard against a string that is only the overlapping prefix/suffix.
+        guard reason.count >= prefix.count + suffix.count else { return nil }
+        return String(inner)
+    }
+
+    /// Removes a paused unit and its rule reason after the user re-checks it (PRD 5.4).
+    func clearPausedUnit(ruleID: UUID, unit: String) {
+        if var paused = pausedUnits[ruleID] {
+            paused.remove(unit)
+            pausedUnits[ruleID] = paused.isEmpty ? nil : paused
+        }
+        guard var record = ruleRecords[ruleID] else { return }
+        let reason = Self.pausedReason(unit)
+        guard let index = record.reasons.firstIndex(of: reason) else { return }
+        record.reasons.remove(at: index)
+        try? store.saveRule(record)
+        ruleRecords[ruleID] = record
+    }
 
     /// Generation of every non-clean tracker before a reconcile, used to detect candidates that changed
     /// while events were missed (offline or asleep).

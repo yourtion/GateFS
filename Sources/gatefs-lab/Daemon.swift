@@ -21,6 +21,37 @@ private actor IdleWatchdog {
     }
 }
 
+/// Persists the manual clock across daemon restarts so a restarted session keeps the time the test driver
+/// already advanced. Stored next to the state database under the session directory.
+enum ManualClockFile {
+    static let initial: TimeInterval = 1_700_000_000
+    static let fileName = "manual-clock"
+
+    static func path(_ sessionDirectory: String) -> String {
+        sessionDirectory + "/" + fileName
+    }
+
+    static func load(sessionDirectory: String) -> Date {
+        guard let data = FileManager.default.contents(atPath: path(sessionDirectory)),
+              let text = String(data: data, encoding: .utf8),
+              let seconds = TimeInterval(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        else {
+            return Date(timeIntervalSince1970: initial)
+        }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    static func save(_ date: Date, sessionDirectory: String) {
+        let text = String(date.timeIntervalSince1970)
+        try? Data(text.utf8).write(to: URL(fileURLWithPath: path(sessionDirectory)), options: [])
+    }
+
+    static func recordAdvance(_ seconds: Int, sessionDirectory: String) {
+        let current = load(sessionDirectory: sessionDirectory)
+        save(current.addingTimeInterval(TimeInterval(seconds)), sessionDirectory: sessionDirectory)
+    }
+}
+
 /// The long-lived lab daemon that owns the ProtectionActor and serves the Unix socket.
 enum Daemon {
     /// Runs the daemon in the current process; never returns.
@@ -62,7 +93,7 @@ enum Daemon {
         do {
             let clock: any EngineClock
             if clockMode == "manual" {
-                clock = ManualClock(start: Date(timeIntervalSince1970: 1_700_000_000))
+                clock = ManualClock(start: ManualClockFile.load(sessionDirectory: sessionDirectory))
             } else {
                 clock = SystemClock()
             }

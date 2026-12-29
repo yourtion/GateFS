@@ -1,6 +1,7 @@
 import Foundation
 import GateFSContracts
 import GateFSEngine
+import GateFSStore
 
 /// JSON shape for `changes --json`.
 struct ChangesOutput: Codable, Sendable {
@@ -23,12 +24,28 @@ struct DiffSpec {
 
 /// Parsed arguments for `wait`.
 struct WaitSpec {
-    let state: String
+    let state: String?
+    let events: String?
     let unit: String?
     let added: Int?
     let modified: Int?
     let removed: Int?
     let timeout: Int
+}
+
+/// Parsed arguments for `events`.
+struct EventsSpec {
+    let json: Bool
+    let limit: Int
+    let ruleID: String?
+}
+
+/// Parsed `fault` subcommand.
+enum FaultAction: Equatable {
+    case show
+    case clear
+    case failNextRevert(String)
+    case crashAfterStep(Int)
 }
 
 /// Parsed arguments for `accept` and `revert`.
@@ -99,7 +116,68 @@ enum Commands {
         case "advance":
             let seconds = try mapped { try parseAdvance(request.arguments) }
             try await engine.advanceClock(bySeconds: seconds)
+            if seconds > 0, let directory = ProcessInfo.processInfo.environment["GATEFS_LAB_SESSION_DIR"] {
+                ManualClockFile.recordAdvance(seconds, sessionDirectory: directory)
+            }
             return "ok"
+        case "reconcile":
+            _ = try mapped { try parseNoArguments(request.arguments, command: "reconcile") }
+            try await engine.reconcileAll()
+            return "ok"
+        case "wake":
+            _ = try mapped { try parseNoArguments(request.arguments, command: "wake") }
+            await engine.handleWake()
+            return "ok"
+        case "repair":
+            let idText = try mapped { try parseSingleID(request.arguments, command: "repair") }
+            guard let id = UUID(uuidString: idText) else {
+                throw GateFSError.invalidArgument("invalid rule id: \(idText)")
+            }
+            return try encodeLine(try await engine.repair(ruleID: id))
+        case "recheck":
+            let idText = try mapped { try parseSingleID(request.arguments, command: "recheck") }
+            guard let id = UUID(uuidString: idText) else {
+                throw GateFSError.invalidArgument("invalid change id: \(idText)")
+            }
+            return try encodeLine(try await engine.recheck(id))
+        case "events":
+            let spec = try mapped { try parseEvents(request.arguments) }
+            let ruleID: UUID?
+            if let raw = spec.ruleID {
+                guard let parsed = UUID(uuidString: raw) else {
+                    throw GateFSError.invalidArgument("invalid rule id: \(raw)")
+                }
+                ruleID = parsed
+            } else {
+                ruleID = nil
+            }
+            let list = try await engine.events(ruleID: ruleID, limit: spec.limit)
+            if spec.json {
+                return try encodeLine(list)
+            }
+            return list.map(eventLine).joined(separator: "\n")
+        case "fault":
+            let action = try mapped { try parseFault(request.arguments) }
+            switch action {
+            case .show:
+                return try encodeLine(await engine.currentFaults())
+            case .clear:
+                await engine.setFaults(FaultSpec())
+                return "ok"
+            case .failNextRevert(let message):
+                await engine.setFaults(FaultSpec(failNextRevert: message))
+                return "ok"
+            case .crashAfterStep(let step):
+                await engine.setFaults(FaultSpec(crashAfterStep: step))
+                return "ok"
+            }
+        case "restart":
+            _ = try mapped { try parseNoArguments(request.arguments, command: "restart") }
+            Task.detached {
+                try? await Task.sleep(for: .milliseconds(100))
+                exit(0)
+            }
+            return "restarting"
         case "stop":
             await engine.stopWatching()
             Task.detached {
@@ -182,22 +260,83 @@ enum Commands {
         guard args.positional.isEmpty else {
             throw UsageError(message: "wait takes no positional arguments")
         }
-        guard let state = args.string("--state") else {
-            throw UsageError(message: "missing --state")
+        let state = args.string("--state")
+        let events = args.string("--events")
+        guard (state != nil) != (events != nil) else {
+            throw UsageError(message: "wait requires exactly one of --state or --events")
         }
-        let allowedStates = ["ready", "pending", "conflict", "externally-reverted", "accepted", "reverted"]
-        guard allowedStates.contains(state) else {
-            throw UsageError(message: "invalid --state: \(state)")
+        if let state {
+            let allowedStates = ["ready", "pending", "conflict", "externally-reverted", "accepted", "reverted"]
+            guard allowedStates.contains(state) else {
+                throw UsageError(message: "invalid --state: \(state)")
+            }
+        }
+        if let events, events.isEmpty {
+            throw UsageError(message: "--events requires an event kind")
         }
         let timeout = try args.int("--timeout") ?? 10
         return WaitSpec(
             state: state,
+            events: events,
             unit: args.string("--unit"),
             added: try args.int("--added"),
             modified: try args.int("--modified"),
             removed: try args.int("--removed"),
             timeout: timeout
         )
+    }
+
+    static func parseNoArguments(_ raw: [String], command: String) throws -> Void {
+        let args = try Arguments(raw, flagNames: [])
+        guard args.positional.isEmpty else {
+            throw UsageError(message: "\(command) takes no positional arguments")
+        }
+    }
+
+    static func parseSingleID(_ raw: [String], command: String) throws -> String {
+        let args = try Arguments(raw, flagNames: [])
+        guard args.positional.count == 1, let id = args.positional.first else {
+            throw UsageError(message: "\(command) requires exactly one id")
+        }
+        return id
+    }
+
+    static func parseEvents(_ raw: [String]) throws -> EventsSpec {
+        let args = try Arguments(raw, flagNames: ["--json"])
+        guard args.positional.isEmpty else {
+            throw UsageError(message: "events takes no positional arguments")
+        }
+        let limit = try args.int("--limit") ?? 100
+        guard limit >= 0 else {
+            throw UsageError(message: "--limit must not be negative")
+        }
+        return EventsSpec(json: args.bool("--json"), limit: limit, ruleID: args.string("--rule"))
+    }
+
+    static func parseFault(_ raw: [String]) throws -> FaultAction {
+        let args = try Arguments(raw, flagNames: [])
+        guard let subcommand = args.positional.first else {
+            throw UsageError(message: "fault requires a subcommand: show|clear|fail-next-revert|crash-after-step")
+        }
+        switch subcommand {
+        case "show", "clear":
+            guard args.positional.count == 1 else {
+                throw UsageError(message: "fault \(subcommand) takes no arguments")
+            }
+            return subcommand == "show" ? .show : .clear
+        case "fail-next-revert":
+            guard args.positional.count == 2 else {
+                throw UsageError(message: "fault fail-next-revert requires a message")
+            }
+            return .failNextRevert(args.positional[1])
+        case "crash-after-step":
+            guard args.positional.count == 2, let step = Int(args.positional[1]), step > 0 else {
+                throw UsageError(message: "fault crash-after-step requires a positive step number")
+            }
+            return .crashAfterStep(step)
+        default:
+            throw UsageError(message: "unknown fault subcommand: \(subcommand)")
+        }
     }
 
     static func parseAdvance(_ raw: [String]) throws -> Int {
@@ -264,11 +403,17 @@ enum Commands {
     // MARK: - Wait
 
     private static func wait(spec: WaitSpec, engine: ProtectionActor) async throws -> String {
-        if spec.state == "ready" {
+        if let kind = spec.events {
+            return try await waitEvent(kind: kind, timeout: spec.timeout, engine: engine)
+        }
+        guard let state = spec.state else {
+            throw GateFSError.invalidArgument("missing --state")
+        }
+        if state == "ready" {
             return try await waitReady(timeout: spec.timeout, engine: engine)
         }
-        guard let target = ChangeState(rawValue: spec.state) else {
-            throw GateFSError.invalidArgument("invalid state: \(spec.state)")
+        guard let target = ChangeState(rawValue: state) else {
+            throw GateFSError.invalidArgument("invalid state: \(state)")
         }
         let deadline = Date().addingTimeInterval(TimeInterval(max(spec.timeout, 0)))
         // Records already in the target state when the wait begins are baseline. The lab clock can be frozen
@@ -298,7 +443,21 @@ enum Commands {
             if Date() >= deadline { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        throw GateFSError.timedOut("wait timed out after \(spec.timeout)s for state \(spec.state)")
+        throw GateFSError.timedOut("wait timed out after \(spec.timeout)s for state \(state)")
+    }
+
+    private static func waitEvent(kind: String, timeout: Int, engine: ProtectionActor) async throws -> String {
+        let startMaxID = (try await engine.events(ruleID: nil, limit: 200)).map(\.id).max() ?? 0
+        let deadline = Date().addingTimeInterval(TimeInterval(max(timeout, 0)))
+        while true {
+            let events = try await engine.events(ruleID: nil, limit: 200)
+            if let match = events.first(where: { $0.kind == kind && $0.id > startMaxID }) {
+                return try encodeLine(match)
+            }
+            if Date() >= deadline { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw GateFSError.timedOut("wait timed out after \(timeout)s for event \(kind)")
     }
 
     private static func waitReady(timeout: Int, engine: ProtectionActor) async throws -> String {
@@ -342,6 +501,16 @@ enum Commands {
             change.unit,
             counts,
             deadline,
+        ].joined(separator: "\t")
+    }
+
+    private static func eventLine(_ event: EventRecord) -> String {
+        [
+            isoString(event.time),
+            event.kind,
+            event.unit ?? "",
+            event.result,
+            event.detail ?? "",
         ].joined(separator: "\t")
     }
 

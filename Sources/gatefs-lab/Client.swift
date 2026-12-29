@@ -179,6 +179,105 @@ enum Client {
         return 0
     }
 
+    /// Restarts a session's daemon in place: asks the old process to exit (when still alive), spawns a fresh
+    /// `__daemon` with the same session directory and clock, updates the metadata pid and waits for the socket.
+    static func restart(session token: String) throws -> Never {
+        let metadata = try SessionStore.load(token)
+        let socketPath = SessionLayout.socket(metadata.sessionDirectory)
+
+        if metadata.pid > 0 && isAlive(metadata.pid) {
+            _ = try? UnixSocketClient.send(
+                LabRequest(command: "restart", arguments: []),
+                to: socketPath,
+                timeout: 2
+            )
+            if !waitUntilDead(pid: metadata.pid, timeout: 5) {
+                _ = kill(metadata.pid, SIGTERM)
+                if !waitUntilDead(pid: metadata.pid, timeout: 2) {
+                    _ = kill(metadata.pid, SIGKILL)
+                    _ = waitUntilDead(pid: metadata.pid, timeout: 1)
+                }
+            }
+        }
+
+        let logPath = SessionLayout.log(metadata.sessionDirectory)
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let logHandle = FileHandle(forWritingAtPath: logPath) else {
+            throw GateFSError.ioFailure("could not open daemon log at \(logPath)")
+        }
+
+        let process = Process()
+        process.executableURL = executableURL()
+        process.arguments = [
+            "__daemon",
+            "--session-dir", metadata.sessionDirectory,
+            "--clock", metadata.clock,
+            "--idle-timeout", "3600",
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = logHandle
+        process.standardError = logHandle
+        do {
+            try process.run()
+        } catch {
+            try? logHandle.close()
+            throw GateFSError.ioFailure("failed to launch lab daemon: \(error)")
+        }
+        try? logHandle.close()
+
+        let restarted = SessionMetadata(
+            token: metadata.token,
+            sessionDirectory: metadata.sessionDirectory,
+            pid: process.processIdentifier,
+            clock: metadata.clock,
+            keep: metadata.keep,
+            createdAt: metadata.createdAt
+        )
+        try SessionStore.save(restarted)
+
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let response = try? UnixSocketClient.send(
+                LabRequest(command: "root", arguments: []),
+                to: socketPath,
+                timeout: 1
+            ), response.ok {
+                writeStdout("restarted")
+                exit(0)
+            }
+            if !isAlive(process.processIdentifier) { break }
+            usleep(100_000)
+        }
+
+        if isAlive(process.processIdentifier) {
+            _ = kill(process.processIdentifier, SIGTERM)
+            if !waitUntilDead(pid: process.processIdentifier, timeout: 2) {
+                _ = kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        throw GateFSError.serviceUnavailable("lab daemon failed to restart; see \(logPath)")
+    }
+
+    /// Waits until the session daemon process is gone. Times out with GateFSError.timedOut (exit 7).
+    static func waitDaemonExit(session token: String, arguments raw: [String]) throws -> Int32 {
+        let args = try Arguments(raw, flagNames: [])
+        guard args.positional.isEmpty else {
+            throw UsageError(message: "wait-daemon-exit takes no positional arguments")
+        }
+        let timeout = try args.int("--timeout") ?? 10
+        guard timeout >= 0 else {
+            throw UsageError(message: "--timeout must not be negative")
+        }
+        let metadata = try SessionStore.load(token)
+        if metadata.pid > 0 && !waitUntilDead(pid: metadata.pid, timeout: TimeInterval(timeout)) {
+            throw GateFSError.timedOut("daemon did not exit within \(timeout)s")
+        }
+        writeStdout("exited")
+        return 0
+    }
+
     /// Prints one line per known session.
     static func list(_ raw: [String]) throws -> Int32 {
         let args = try Arguments(raw, flagNames: [])

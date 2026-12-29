@@ -11,10 +11,10 @@ private struct ArchivedFile: Sendable, Hashable {
     let data: Data
 }
 
-private final class ArchiveLog: Sendable {
+private final class ArchiveLog {
     private let entries = Mutex<[ArchivedFile]>([])
 
-    func makeArchive() -> @Sendable (String, Data) throws -> Void {
+    func makeArchive() -> (String, Data) throws -> Void {
         { [self] path, data in
             entries.withLock { $0.append(ArchivedFile(path: path, data: data)) }
         }
@@ -46,7 +46,7 @@ private func makePlan(
     candidateFiles: [(String, String, Bool)]
 ) throws -> (
     plan: RestorePlan,
-    content: @Sendable (String) throws -> Data?,
+    content: (String) throws -> Data?,
     candidateDigest: String
 ) {
     let baselineDir = try TempDir()
@@ -356,7 +356,7 @@ private func expectNoTempFiles(in dir: TempDir) throws {
         candidateFiles: [("f.txt", "v2", false)]
     )
     let step = try #require(setup.plan.steps.first)
-    let missingContent: @Sendable (String) throws -> Data? = { _ in nil }
+    let missingContent: (String) throws -> Data? = { _ in nil }
     let log = ArchiveLog()
 
     let error = thrownGateFSError {
@@ -428,7 +428,7 @@ private func expectNoTempFiles(in dir: TempDir) throws {
 
     let baselineData = Data("v1".utf8)
     let contents = [Digesting.sha256Hex(baselineData): baselineData]
-    let content: @Sendable (String) throws -> Data? = { contents[$0] }
+    let content: (String) throws -> Data? = { contents[$0] }
     let log = ArchiveLog()
 
     try RestoreExecutor().apply(

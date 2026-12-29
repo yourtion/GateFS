@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Synchronization
 import GateFSContracts
 import GateFSCore
 import GateFSStore
@@ -44,6 +43,18 @@ extension ProtectionActor {
                 }
                 guard !Task.isCancelled, let self else { return }
                 await self.reconcileAllQuietly()
+            }
+        }
+
+        // The root may have been replaced while watching was stopped, and FSEvents only reports changes under
+        // the old path (PRD 3.2 / T09). Degrade such rules as soon as the watcher is armed; leave healthy
+        // rules to the normal event / wake reconcile so pending conflict detection sees the full generation jump.
+        for ruleID in Array(ruleRecords.keys) {
+            guard let record = ruleRecords[ruleID] else { continue }
+            let matches = (try? PathInspector.attributes(atPath: record.rule.path))?
+                .identity.description == record.rootIdentity
+            if !matches {
+                _ = try? await reconcile(ruleID)
             }
         }
     }
@@ -298,15 +309,50 @@ extension ProtectionActor {
                 changeID: changeID,
                 trigger: "deadline"
             )
+            if let reverted = try? store.change(id: changeID), reverted.state == .reverted {
+                await pauseUnitAfterRepeatedReverts(ruleID: ruleID, unit: unit)
+            }
         } catch {
             let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
             try? await markConflict(stored, reason: reason)
         }
     }
 
+    /// PRD 5.4: repeated automatic re-installs that keep getting reverted pause the unit until the user re-checks it.
+    func pauseUnitAfterRepeatedReverts(ruleID: UUID, unit: String) async {
+        let now = await clock.now()
+        guard let events = try? store.events(ruleID: ruleID, limit: 100) else { return }
+        let cutoff = now.addingTimeInterval(-600)
+        let reverts = events.filter {
+            $0.unit == unit && $0.kind == "reverted" && $0.detail == "deadline" && $0.time >= cutoff
+        }
+        guard reverts.count >= 3 else { return }
+        pausedUnits[ruleID, default: []].insert(unit)
+        if var record = ruleRecords[ruleID] {
+            Self.appendReason(Self.pausedReason(unit), to: &record.reasons)
+            try? store.saveRule(record)
+            ruleRecords[ruleID] = record
+        }
+        _ = try? store.appendEvent(
+            EventRecord(
+                time: now,
+                ruleID: ruleID,
+                unit: unit,
+                kind: "unit-paused",
+                result: "ok"
+            )
+        )
+    }
+
     // MARK: - Restore
 
-    func performRevert(ruleID: UUID, unit: String, changeID: UUID, trigger: String) async throws {
+    func performRevert(
+        ruleID: UUID,
+        unit: String,
+        changeID: UUID,
+        trigger: String,
+        resumeFrom: Int = 0
+    ) async throws {
         guard let tracker = trackers[ruleID]?[unit],
               tracker.changeID == changeID,
               tracker.candidate != nil
@@ -348,63 +394,59 @@ extension ProtectionActor {
             return
         }
 
-        // 2. Plan.
-        let baseline = try storedManifest(record.beforeDigest)
-        let plan = RestorePlanner.makePlan(changeID: changeID, baseline: baseline, candidate: current)
+        // 2. Plan. A resumed restore replays the original plan from the persisted unfinished operation so
+        //    the step indices line up with the prefix already verified on disk.
+        var resumeOperation: OperationRecord?
+        let plan: RestorePlan
+        if resumeFrom > 0 {
+            let unfinished = (try store.operations(changeID: changeID)).filter { $0.result == nil }
+            resumeOperation = unfinished.last(where: { $0.progress == resumeFrom }) ?? unfinished.last
+            guard let resumeOperation,
+                  let original = try? JSONCodec.decoder.decode(RestorePlan.self, from: resumeOperation.plan)
+            else {
+                throw GateFSError.storageFailure("unfinished restore operation missing for resume")
+            }
+            plan = original
+        } else {
+            let baseline = try storedManifest(record.beforeDigest)
+            plan = RestorePlanner.makePlan(changeID: changeID, baseline: baseline, candidate: current)
+        }
 
         // 3. Persist the operation before any disk write so a crash can be replayed.
-        let operationID = UUID()
+        let operationID: UUID
+        let operation: OperationRecord
         let startedAt = await clock.now()
-        let operation = OperationRecord(
-            id: operationID,
-            changeID: changeID,
-            action: "revert",
-            plan: try JSONCodec.encoder.encode(plan),
-            progress: 0,
-            result: nil,
-            startedAt: startedAt,
-            updatedAt: startedAt
-        )
+        if resumeOperation != nil, let reused = resumeOperation {
+            operationID = reused.id
+            operation = reused
+        } else {
+            operationID = UUID()
+            operation = OperationRecord(
+                id: operationID,
+                changeID: changeID,
+                action: "revert",
+                plan: try JSONCodec.encoder.encode(plan),
+                progress: 0,
+                result: nil,
+                startedAt: startedAt,
+                updatedAt: startedAt
+            )
+        }
         try store.withTransaction {
             try store.saveOperation(operation)
             record.state = .applying
             try store.saveChange(record)
         }
 
-        // 4. Prefetch baseline bytes: the content closure is @Sendable and must not capture the store.
-        var needed: Set<String> = []
-        for step in plan.steps where !step.targetDigest.isEmpty {
-            needed.insert(step.targetDigest)
-        }
-        var fetched: [String: Data] = [:]
-        do {
-            for digest in needed {
-                guard let data = try store.content.get(digest) else {
-                    throw GateFSError.storageFailure("baseline object missing: \(digest)")
-                }
-                fetched[digest] = data
-            }
-        } catch {
-            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
-            var failed = operation
-            failed.result = "failed"
-            failed.updatedAt = await clock.now()
-            try? store.saveOperation(failed)
-            let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
-            try await markConflict(record, reason: reason)
-            return
-        }
-        let contents = fetched
-
-        let archived = Mutex<[(String, Data)]>([])
-        let progressBuffer = Mutex<[RestoreProgress]>([])
-        let crashAfterStep = activeFaults.crashAfterStep
-
-        // 5. Apply. Synchronous, so the actor does not re-enter until it finishes.
+        // 4. Apply. Synchronous, so the actor does not re-enter until it finishes. Archived bytes go straight to
+        //    the content store and progress is persisted on every completed step (PRD 5.4).
+        let baseline = try storedManifest(record.beforeDigest)
         let unitRoot = revertUnitRoot(rule: rule, unit: unit, baseline: baseline)
+        let progressNow = await clock.now()
+        let crashAfterStep = activeFaults.crashAfterStep
         var configuredExecutor = executor
-        configuredExecutor.onProgress = { progress in
-            progressBuffer.withLock { $0.append(progress) }
+        configuredExecutor.onProgress = { [self] progress in
+            recordProgress(operationID, progress, now: progressNow)
             if let crashAfterStep, progress.completed, progress.stepIndex + 1 == crashAfterStep {
                 // Simulated mid-restore crash for recovery tests (PRD 8.1 T11).
                 exit(97)
@@ -415,21 +457,14 @@ extension ProtectionActor {
             try configuredExecutor.apply(
                 plan,
                 unitRoot: unitRoot,
-                currentDigest: current.digest,
-                content: { contents[$0] },
-                archive: { relativePath, data in
-                    archived.withLock { $0.append((relativePath, data)) }
-                }
+                currentDigest: resumeFrom > 0 ? plan.candidateDigest : current.digest,
+                resumeFrom: resumeFrom,
+                content: { try store.content.get($0) },
+                archive: { _, data in _ = try store.content.put(data) }
             )
             try removeRevertedUnitRootIfEmpty(rule: rule, unit: unit, baseline: baseline, path: unitRoot)
         } catch {
-            // Keep the archived bytes even though the operation failed.
-            let archivedItems = archived.withLock { $0 }
-            for (_, data) in archivedItems {
-                _ = try? store.content.put(data)
-            }
-            var failed = operation
-            failed.progress = progressBuffer.withLock { $0.filter { $0.completed }.count }
+            var failed = (try? store.operation(id: operationID)) ?? operation
             failed.result = "failed"
             failed.updatedAt = await clock.now()
             try store.saveOperation(failed)
@@ -439,12 +474,7 @@ extension ProtectionActor {
             return
         }
 
-        // 6. Archive the withdrawn content.
-        for (_, data) in archived.withLock({ $0 }) {
-            _ = try store.content.put(data)
-        }
-
-        // 7. Post-restore rescan must match the baseline.
+        // 5. Post-restore rescan must match the baseline.
         let after: Manifest
         do {
             after = try rescanUnit(rule: rule, unit: unit)
@@ -459,7 +489,7 @@ extension ProtectionActor {
             return
         }
 
-        // 8. Close the change.
+        // 6. Close the change.
         var closedTracker = tracker
         closedTracker.markReverted()
         trackers[ruleID, default: [:]][unit] = closedTracker
@@ -485,11 +515,11 @@ extension ProtectionActor {
         )
     }
 
-    func recordProgress(operationID: UUID, _ progress: RestoreProgress) {
+    func recordProgress(_ operationID: UUID, _ progress: RestoreProgress, now: Date) {
+        guard progress.completed else { return }
         guard var operation = try? store.operation(id: operationID) else { return }
-        let completed = progress.stepIndex + (progress.completed ? 1 : 0)
-        guard completed > operation.progress else { return }
-        operation.progress = completed
+        operation.progress = progress.stepIndex + 1
+        operation.updatedAt = now
         try? store.saveOperation(operation)
     }
 
@@ -533,7 +563,7 @@ extension ProtectionActor {
         unitExists(rule: rule, unit: unit) ? try scanOnly(rule: rule, unit: unit) : .empty
     }
 
-    private func revertUnitRoot(rule: Rule, unit: String, baseline: Manifest) -> String {
+    func revertUnitRoot(rule: Rule, unit: String, baseline: Manifest) -> String {
         if rule.kind == .file {
             return parentDirectory(of: rule.path)
         }

@@ -13,10 +13,22 @@ usage: gatefs-lab <command> [options]
   changes [--json] --session <token>
   diff <changeID> [--json] --session <token>
   wait --state <ready|pending|conflict|externally-reverted|accepted|reverted> [--unit U] [--added N] [--modified N] [--removed N] [--timeout S] --session <token>
+  wait --events <kind> [--timeout S] --session <token>
   accept <changeID> [--generation N] --session <token>
   revert <changeID> [--generation N] --session <token>
   history [--json] [--limit N] --session <token>
+  events [--json] [--limit N] [--rule <ruleID>] --session <token>
   advance <seconds> --session <token>
+  reconcile --session <token>
+  wake --session <token>
+  repair <ruleID> --session <token>
+  recheck <changeID> --session <token>
+  fault show --session <token>
+  fault clear --session <token>
+  fault fail-next-revert <message> --session <token>
+  fault crash-after-step <N> --session <token>
+  restart --session <token>
+  wait-daemon-exit [--timeout S] --session <token>
 """
 
 private func run(_ arguments: [String]) throws -> Int32 {
@@ -97,6 +109,29 @@ private func run(_ arguments: [String]) throws -> Int32 {
     case "advance":
         _ = try Commands.parseAdvance(commandArguments)
         try Client.send(LabRequest(command: "advance", arguments: commandArguments), session: session)
+    case "reconcile":
+        try Commands.parseNoArguments(commandArguments, command: "reconcile")
+        try Client.send(LabRequest(command: "reconcile", arguments: commandArguments), session: session)
+    case "wake":
+        try Commands.parseNoArguments(commandArguments, command: "wake")
+        try Client.send(LabRequest(command: "wake", arguments: commandArguments), session: session)
+    case "repair":
+        _ = try Commands.parseSingleID(commandArguments, command: "repair")
+        try Client.send(LabRequest(command: "repair", arguments: commandArguments), session: session)
+    case "recheck":
+        _ = try Commands.parseSingleID(commandArguments, command: "recheck")
+        try Client.send(LabRequest(command: "recheck", arguments: commandArguments), session: session)
+    case "events":
+        _ = try Commands.parseEvents(commandArguments)
+        try Client.send(LabRequest(command: "events", arguments: commandArguments), session: session)
+    case "fault":
+        _ = try Commands.parseFault(commandArguments)
+        try Client.send(LabRequest(command: "fault", arguments: commandArguments), session: session)
+    case "restart":
+        try Commands.parseNoArguments(commandArguments, command: "restart")
+        try Client.restart(session: session)
+    case "wait-daemon-exit":
+        return try Client.waitDaemonExit(session: session, arguments: commandArguments)
     default:
         throw UsageError(message: "unknown command: \(command)")
     }

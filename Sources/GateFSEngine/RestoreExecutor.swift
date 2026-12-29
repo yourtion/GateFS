@@ -21,14 +21,15 @@ public struct RestoreProgress: Sendable, Hashable {
 }
 
 /// Executes a RestorePlan on disk. Each write goes through a same-directory temp file and rename; missing files are recreated exclusively.
-public struct RestoreExecutor: Sendable {
+/// Not `Sendable`: `apply` is called synchronously from the owning actor and its callbacks never escape.
+public struct RestoreExecutor {
     public let reader: StableReader
-    /// nil in production unless the caller wants progress.
-    public var onProgress: (@Sendable (RestoreProgress) -> Void)?
+    /// nil unless the caller wants progress.
+    public var onProgress: ((RestoreProgress) -> Void)?
 
     public init(
         reader: StableReader = StableReader(),
-        onProgress: (@Sendable (RestoreProgress) -> Void)? = nil
+        onProgress: ((RestoreProgress) -> Void)? = nil
     ) {
         self.reader = reader
         self.onProgress = onProgress
@@ -36,21 +37,24 @@ public struct RestoreExecutor: Sendable {
 
     /// - Parameters:
     ///   - unitRoot: the directory that `relativePath`s are joined to. For a file unit pass the file's parent directory (the step's relativePath is then the basename).
-    ///   - currentDigest: the unit manifest digest the caller just verified on disk.
+    ///   - currentDigest: the unit manifest digest the caller just verified on disk (for a resumed plan, its candidate digest).
+    ///   - resumeFrom: skip the first `resumeFrom` steps, which are already completed on disk and must have been checked with `verifyCompletedSteps`. Progress callbacks are only emitted for the steps that run, with their absolute plan index.
     ///   - content: returns the stored bytes for `targetDigest`; nil means the baseline object is missing.
     ///   - archive: receives the bytes of every file about to be deleted or overwritten, before that happens ("封存待撤回内容").
     public func apply(
         _ plan: RestorePlan,
         unitRoot: String,
         currentDigest: String,
-        content: @Sendable (String) throws -> Data?,
-        archive: @Sendable (String, Data) throws -> Void
+        resumeFrom stepIndex: Int = 0,
+        content: (String) throws -> Data?,
+        archive: (String, Data) throws -> Void
     ) throws {
         guard currentDigest == plan.candidateDigest else {
             throw GateFSError.busy("unit changed since the plan was made")
         }
+        let start = min(max(stepIndex, 0), plan.steps.count)
 
-        for (index, step) in plan.steps.enumerated() {
+        for (index, step) in plan.steps.enumerated() where index >= start {
             onProgress?(
                 RestoreProgress(stepIndex: index, stepCount: plan.steps.count, step: step, completed: false)
             )
@@ -61,13 +65,50 @@ public struct RestoreExecutor: Sendable {
         }
     }
 
+    /// Checks that the steps with index `< stepCount` already left the disk in their completed state:
+    /// restored/recreated files hold `targetDigest`, removed added files are gone, and recreated/removed
+    /// directories exist or are absent as their action requires. Throws `GateFSError.busy` on the first mismatch.
+    public func verifyCompletedSteps(_ plan: RestorePlan, unitRoot: String, stepCount: Int) throws {
+        let limit = min(max(stepCount, 0), plan.steps.count)
+        for index in 0..<limit {
+            let step = plan.steps[index]
+            let path = Self.join(unitRoot, step.relativePath)
+            let completed: Bool
+            switch step.action {
+            case .removeAdded:
+                completed = !Self.exists(path)
+            case .restoreModified:
+                completed = Self.fileDigest(reader: reader, atPath: path) == step.targetDigest
+            case .recreateMissing:
+                if step.isDirectory {
+                    completed = Self.isDirectory(path)
+                } else {
+                    completed = Self.fileDigest(reader: reader, atPath: path) == step.targetDigest
+                }
+            case .setExecutable:
+                if let attributes = try? PathInspector.attributes(atPath: path),
+                   attributes.type == .file,
+                   attributes.executable == step.executable,
+                   let digest = Self.fileDigest(reader: reader, atPath: path)
+                {
+                    completed = digest == step.expectedCurrentDigest
+                } else {
+                    completed = false
+                }
+            }
+            guard completed else {
+                throw GateFSError.busy("step \(index) \(step.relativePath) is not in its completed state")
+            }
+        }
+    }
+
     // MARK: - Step execution
 
     private func execute(
         _ step: RestoreStep,
         unitRoot: String,
-        content: @Sendable (String) throws -> Data?,
-        archive: @Sendable (String, Data) throws -> Void
+        content: (String) throws -> Data?,
+        archive: (String, Data) throws -> Void
     ) throws {
         switch step.action {
         case .removeAdded:
@@ -92,7 +133,7 @@ public struct RestoreExecutor: Sendable {
     private func removeAddedFile(
         _ step: RestoreStep,
         unitRoot: String,
-        archive: @Sendable (String, Data) throws -> Void
+        archive: (String, Data) throws -> Void
     ) throws {
         let path = Self.join(unitRoot, step.relativePath)
         let current: Data
@@ -127,8 +168,8 @@ public struct RestoreExecutor: Sendable {
     private func restoreModifiedFile(
         _ step: RestoreStep,
         unitRoot: String,
-        content: @Sendable (String) throws -> Data?,
-        archive: @Sendable (String, Data) throws -> Void
+        content: (String) throws -> Data?,
+        archive: (String, Data) throws -> Void
     ) throws {
         let path = Self.join(unitRoot, step.relativePath)
         let current = try reader.readFile(atPath: path).data
@@ -154,7 +195,7 @@ public struct RestoreExecutor: Sendable {
     private func recreateMissingFile(
         _ step: RestoreStep,
         unitRoot: String,
-        content: @Sendable (String) throws -> Data?
+        content: (String) throws -> Data?
     ) throws {
         let path = Self.join(unitRoot, step.relativePath)
         let mode: mode_t = step.executable ? 0o755 : 0o644
@@ -209,7 +250,7 @@ public struct RestoreExecutor: Sendable {
 
     private static func loadTarget(
         for step: RestoreStep,
-        content: @Sendable (String) throws -> Data?
+        content: (String) throws -> Data?
     ) throws -> Data {
         guard let target = try content(step.targetDigest) else {
             throw GateFSError.storageFailure("baseline object missing: \(step.targetDigest)")
@@ -299,6 +340,19 @@ public struct RestoreExecutor: Sendable {
 
     private static func join(_ root: String, _ relativePath: String) -> String {
         root.hasSuffix("/") ? root + relativePath : root + "/" + relativePath
+    }
+
+    private static func exists(_ path: String) -> Bool {
+        (try? PathInspector.attributes(atPath: path)) != nil
+    }
+
+    private static func isDirectory(_ path: String) -> Bool {
+        (try? PathInspector.attributes(atPath: path))?.type == .directory
+    }
+
+    private static func fileDigest(reader: StableReader, atPath path: String) -> String? {
+        guard let content = try? reader.readFile(atPath: path) else { return nil }
+        return Digesting.sha256Hex(content.data)
     }
 
     private static func directoryName(of path: String) -> String {
