@@ -134,6 +134,19 @@ private func expectInvalidArgument(_ message: String, _ body: () throws -> Void)
     #expect(try store.manifest(digest: "missing") == nil)
 }
 
+@Test func manifestRoundTripKeepsMode() throws {
+    let dir = try TempStateDir()
+    defer { dir.remove() }
+    let store = try StateStore(directory: dir.url)
+    let plain = ManifestEntry(relativePath: "cfg", kind: .file, executable: false, size: 1, digest: "abc")
+    let restricted = ManifestEntry(relativePath: "cfg", kind: .file, executable: false, size: 1, digest: "abc", mode: 0o600)
+    let manifest = Manifest(entries: [restricted])
+    #expect(manifest.digest == Manifest(entries: [plain]).digest)
+
+    try store.saveManifest(manifest)
+    #expect(try store.manifest(digest: manifest.digest)?.entry(at: "cfg")?.mode == 0o600)
+}
+
 @Test func saveManifestWithContents() throws {
     let dir = try TempStateDir()
     defer { dir.remove() }

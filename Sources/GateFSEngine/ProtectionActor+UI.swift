@@ -276,10 +276,7 @@ public extension ProtectionActor {
                     if containsNul || (oldData != nil && oldText == nil) || (newData != nil && newText == nil) {
                         isBinary = true
                     } else {
-                        diff = TextDiff.make(
-                            old: uiRedactText(oldText ?? ""),
-                            new: uiRedactText(newText ?? "")
-                        )
+                        diff = TextDiff.make(old: oldText ?? "", new: newText ?? "")
                     }
                 }
             }
@@ -321,13 +318,4 @@ extension ProtectionActor {
 
 private func uiJoin(_ base: String, _ name: String) -> String {
     base.hasSuffix("/") ? base + name : base + "/" + name
-}
-
-/// Redacts secrets per line while preserving the original line structure for TextDiff.make.
-private func uiRedactText(_ text: String) -> String {
-    guard !text.isEmpty else { return text }
-    let lines = text.unicodeScalars
-        .split(separator: "\n" as Unicode.Scalar, omittingEmptySubsequences: false)
-        .map { Redaction.redact(String($0)) }
-    return lines.joined(separator: "\n")
 }

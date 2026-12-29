@@ -535,6 +535,37 @@ private func eventStreamCollector(
     await actor.stopWatching()
 }
 
+@Test func textDiff_changedSecretShowsAsRemovedAndAdded() async throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.mkdir("cfg")
+    try dir.write("cfg/a.txt", "api_key = \"sk-legit-111\"\nname = \"x\"\n")
+
+    let clock = ManualClock(start: t0)
+    let actor = try await makeActor(dir, clock: clock)
+    _ = try await actor.register(path: dir.path("cfg"), kind: .directory, policy: .manual)
+    try await actor.startWatching()
+
+    try dir.write("cfg/a.txt", "api_key = \"sk-attacker-222\"\nname = \"x\"\n")
+    try await waitUntil { try await actor.pending().first?.modified == 1 }
+    let changeID = try #require(try await actor.pending().first?.id)
+
+    let result = try await actor.textDiff(changeID: changeID)
+    let file = try #require(result.files.first { $0.relativePath == "a.txt" })
+    let diff = try #require(file.diff)
+    // Compared on the raw lines, so the swap is visible; the output is still redacted.
+    #expect(diff.removed == 1)
+    #expect(diff.added == 1)
+    let removed = try #require(diff.lines.first { $0.kind == .removed })
+    #expect(removed.text == "api_key = \"••••••••\"")
+    #expect(removed.oldLineNumber == 1)
+    let added = try #require(diff.lines.first { $0.kind == .added })
+    #expect(added.text == "api_key = \"••••••••\"")
+    #expect(added.newLineNumber == 1)
+    #expect(diff.lines.allSatisfy { !$0.text.contains("sk-") })
+    await actor.stopWatching()
+}
+
 @Test func textDiff_directoryEntriesHaveNoDiff() async throws {
     let dir = try TempDir()
     defer { dir.remove() }
