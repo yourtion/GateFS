@@ -12,7 +12,10 @@ extension ProtectionActor {
     /// Watches every rule root (and the parent directory of a file rule, filtered by name). Idempotent.
     public func startWatching() async throws {
         try requireLoaded()
+        watchingRequested = true
         guard watcher == nil else { return }
+        // With no rules there is nothing to watch; the next register re-arms it (PRD 4.1 single writer).
+        guard !ruleRecords.isEmpty else { return }
 
         var pathSet = Set<String>()
         for record in ruleRecords.values {
@@ -47,6 +50,7 @@ extension ProtectionActor {
 
     /// Stops FSEvents, the debounce / deadline / patrol tasks. In-flight changes stay recorded.
     public func stopWatching() async {
+        watchingRequested = false
         watcher?.cancel()
         watcher = nil
         eventTask?.cancel()
@@ -63,6 +67,38 @@ extension ProtectionActor {
             }
         }
         deadlineTasks.removeAll()
+    }
+
+    /// Call after wake or a large wall-clock jump: full reconcile and fresh timers.
+    public func handleWake() async {
+        guard loaded else { return }
+        let now = await clock.now()
+        let generationsBefore = pendingGenerations()
+        _ = try? await reconcileAll()
+        _ = try? await conflictExpiredChanges(
+            generationsBefore: generationsBefore,
+            now: now,
+            reason: "deadline passed while offline and the candidate changed; re-check to decide"
+        )
+        for (ruleID, trackerMap) in trackers {
+            for (unit, tracker) in trackerMap {
+                guard !tracker.isClean,
+                      let changeID = tracker.changeID,
+                      let deadline = tracker.deadline,
+                      let stored = try? store.change(id: changeID),
+                      stored.state == .pending
+                else { continue }
+                // Re-arm with the same deadline so a sleeping task recomputes the remaining time.
+                cancelDeadline(ruleID: ruleID, unit: unit)
+                scheduleDeadline(ruleID: ruleID, unit: unit, changeID: changeID, deadline: deadline)
+            }
+        }
+    }
+
+    /// Recorded events, newest first.
+    public func events(ruleID: UUID?, limit: Int = 100) async throws -> [EventRecord] {
+        try requireLoaded()
+        return try store.events(ruleID: ruleID, limit: limit)
     }
 
     // MARK: - Decision and history
@@ -207,6 +243,7 @@ extension ProtectionActor {
     func scheduleDeadline(ruleID: UUID, unit: String, changeID: UUID, deadline: Date?) {
         cancelDeadline(ruleID: ruleID, unit: unit)
         guard let deadline else { return }
+        deadlineGenerations[ruleID, default: [:]][unit] = trackers[ruleID]?[unit]?.generation ?? 0
         let clock = self.clock
         deadlineTasks[ruleID, default: [:]][unit] = Task { [weak self] in
             do {
@@ -220,10 +257,15 @@ extension ProtectionActor {
     }
 
     func cancelDeadline(ruleID: UUID, unit: String) {
-        guard var tasks = deadlineTasks[ruleID] else { return }
-        tasks[unit]?.cancel()
-        tasks.removeValue(forKey: unit)
-        deadlineTasks[ruleID] = tasks.isEmpty ? nil : tasks
+        if var tasks = deadlineTasks[ruleID] {
+            tasks[unit]?.cancel()
+            tasks.removeValue(forKey: unit)
+            deadlineTasks[ruleID] = tasks.isEmpty ? nil : tasks
+        }
+        if var generations = deadlineGenerations[ruleID] {
+            generations.removeValue(forKey: unit)
+            deadlineGenerations[ruleID] = generations.isEmpty ? nil : generations
+        }
     }
 
     func handleDeadline(ruleID: UUID, unit: String, changeID: UUID) async {
@@ -241,12 +283,25 @@ extension ProtectionActor {
             cancelDeadline(ruleID: ruleID, unit: unit)
             return
         }
-        _ = try? await performRevert(
-            ruleID: ruleID,
-            unit: unit,
-            changeID: changeID,
-            trigger: "deadline"
-        )
+        // PRD 3.1: at the deadline the candidate must still be the version the deadline was armed for.
+        guard current.generation == deadlineGenerations[ruleID]?[unit] else {
+            if let stored = try? store.change(id: changeID) {
+                try? await markConflict(stored, reason: "candidate changed at the deadline; re-check to decide")
+            }
+            return
+        }
+        guard let stored = try? store.change(id: changeID) else { return }
+        do {
+            try await performRevert(
+                ruleID: ruleID,
+                unit: unit,
+                changeID: changeID,
+                trigger: "deadline"
+            )
+        } catch {
+            let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
+            try? await markConflict(stored, reason: reason)
+        }
     }
 
     // MARK: - Restore
@@ -265,6 +320,15 @@ extension ProtectionActor {
             throw GateFSError.invalidArgument("unknown rule")
         }
 
+        // Test/lab fault hook: one-shot storage failure before anything is written (PRD 8.1 T11).
+        let activeFaults = faults.take()
+        if let message = activeFaults.failNextRevert {
+            let error = GateFSError.storageFailure(message)
+            // PRD 6.1 step 5: stop automatic overwrites until the user repairs the rule.
+            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
+            throw error
+        }
+
         record.state = .checking
         record.reason = nil
         try store.saveChange(record)
@@ -274,6 +338,7 @@ extension ProtectionActor {
         do {
             current = try rescanUnit(rule: rule, unit: unit)
         } catch {
+            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
             let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
             try await markConflict(record, reason: reason)
             return
@@ -312,22 +377,38 @@ extension ProtectionActor {
             needed.insert(step.targetDigest)
         }
         var fetched: [String: Data] = [:]
-        for digest in needed {
-            guard let data = try store.content.get(digest) else {
-                throw GateFSError.storageFailure("baseline object missing: \(digest)")
+        do {
+            for digest in needed {
+                guard let data = try store.content.get(digest) else {
+                    throw GateFSError.storageFailure("baseline object missing: \(digest)")
+                }
+                fetched[digest] = data
             }
-            fetched[digest] = data
+        } catch {
+            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
+            var failed = operation
+            failed.result = "failed"
+            failed.updatedAt = await clock.now()
+            try? store.saveOperation(failed)
+            let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
+            try await markConflict(record, reason: reason)
+            return
         }
         let contents = fetched
 
         let archived = Mutex<[(String, Data)]>([])
         let progressBuffer = Mutex<[RestoreProgress]>([])
+        let crashAfterStep = activeFaults.crashAfterStep
 
         // 5. Apply. Synchronous, so the actor does not re-enter until it finishes.
         let unitRoot = revertUnitRoot(rule: rule, unit: unit, baseline: baseline)
         var configuredExecutor = executor
         configuredExecutor.onProgress = { progress in
             progressBuffer.withLock { $0.append(progress) }
+            if let crashAfterStep, progress.completed, progress.stepIndex + 1 == crashAfterStep {
+                // Simulated mid-restore crash for recovery tests (PRD 8.1 T11).
+                exit(97)
+            }
         }
         do {
             try ensureUnitRootDirectory(rule: rule, unit: unit, path: unitRoot)
@@ -352,6 +433,7 @@ extension ProtectionActor {
             failed.result = "failed"
             failed.updatedAt = await clock.now()
             try store.saveOperation(failed)
+            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
             let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
             try await markConflict(record, reason: reason)
             return
@@ -367,6 +449,7 @@ extension ProtectionActor {
         do {
             after = try rescanUnit(rule: rule, unit: unit)
         } catch {
+            try degradeRuleIfNeeded(ruleID: ruleID, error: error)
             let reason = (error as? GateFSError).map(Self.message(of:)) ?? "\(error)"
             try await markConflict(record, reason: "post-restore rescan failed: \(reason)")
             return
@@ -446,7 +529,7 @@ extension ProtectionActor {
         }
     }
 
-    private func rescanUnit(rule: Rule, unit: String) throws -> Manifest {
+    func rescanUnit(rule: Rule, unit: String) throws -> Manifest {
         unitExists(rule: rule, unit: unit) ? try scanOnly(rule: rule, unit: unit) : .empty
     }
 

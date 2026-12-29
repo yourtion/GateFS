@@ -21,10 +21,15 @@ public actor ProtectionActor {
     var eventTask: Task<Void, Never>?
     var debounceTasks: [UUID: Task<Void, Never>] = [:]
     var deadlineTasks: [UUID: [String: Task<Void, Never>]] = [:]
+    /// Generation of each armed deadline's candidate; a deadline only reverts while it still matches (PRD 3.1).
+    var deadlineGenerations: [UUID: [String: UInt64]] = [:]
     var patrolTask: Task<Void, Never>?
+    /// True between `startWatching()` and `stopWatching()`; a register while armed with no rules creates the watcher.
+    var watchingRequested = false
     let executor: RestoreExecutor
     let quietPeriod: Duration
     let patrolInterval: Duration
+    let faults: FaultInjector
 
     private static let activeStates: [ChangeState] = [.pending, .checking, .applying, .conflict]
 
@@ -34,7 +39,8 @@ public actor ProtectionActor {
         scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
         clock: any EngineClock,
         quietPeriod: Duration = .milliseconds(300),
-        patrolInterval: Duration = .seconds(60)
+        patrolInterval: Duration = .seconds(60),
+        faults: FaultInjector = FaultInjector()
     ) throws {
         self.stateDirectory = stateDirectory
         self.scanner = scanner
@@ -42,6 +48,7 @@ public actor ProtectionActor {
         self.executor = RestoreExecutor()
         self.quietPeriod = quietPeriod
         self.patrolInterval = patrolInterval
+        self.faults = faults
         let directoryLock = try StateDirectoryLock(path: stateDirectory)
         self.lock = directoryLock
         self.store = try StateStore(directory: URL(fileURLWithPath: stateDirectory))
@@ -53,21 +60,26 @@ public actor ProtectionActor {
         scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
         clock: any EngineClock,
         quietPeriod: Duration = .milliseconds(300),
-        patrolInterval: Duration = .seconds(60)
+        patrolInterval: Duration = .seconds(60),
+        faults: FaultInjector = FaultInjector()
     ) async throws -> ProtectionActor {
         let actor = try ProtectionActor(
             stateDirectory: stateDirectory,
             scanner: scanner,
             clock: clock,
             quietPeriod: quietPeriod,
-            patrolInterval: patrolInterval
+            patrolInterval: patrolInterval,
+            faults: faults
         )
         try await actor.load()
         return actor
     }
 
-    /// Loads rules, units, baselines and active changes from the store. Must be called once before any other method; others throw GateFSError.serviceUnavailable("engine not loaded") before that.
+    /// Loads state from the store following PRD 6.1: rules and active changes, unfinished restore operations,
+    /// reconcile, rebuild timers, then resume restorable reverts. Must be called once before any other method;
+    /// others throw GateFSError.serviceUnavailable("engine not loaded") before that.
     public func load() async throws {
+        // 1. Rules, units, baselines and active changes.
         let rules = try store.rules()
         for var record in rules {
             ruleRecords[record.rule.id] = record
@@ -125,17 +137,103 @@ public actor ProtectionActor {
                 ruleRecords[record.rule.id] = record
             }
         }
+
+        // 2. Unfinished restore operations (PRD 6.1 step 2): record the real outcome, resume only when the
+        //    tree still equals the expected old value, otherwise surface a conflict.
+        var resumable: [UUID] = []
+        for var op in try store.unfinishedOperations() {
+            guard let change = try store.change(id: op.changeID),
+                  let rule = ruleRecords[change.ruleID]?.rule,
+                  let tracker = trackers[change.ruleID]?[change.unit]
+            else {
+                op.result = "interrupted"
+                op.updatedAt = await clock.now()
+                try store.saveOperation(op)
+                continue
+            }
+            guard let plan = try? JSONCodec.decoder.decode(RestorePlan.self, from: op.plan),
+                  let current = try? rescanUnit(rule: rule, unit: change.unit)
+            else {
+                op = try await markInterrupted(change, operation: op)
+                continue
+            }
+            let baseline = try storedManifest(plan.baselineDigest)
+            if current.digest == baseline.digest {
+                let now = await clock.now()
+                op.result = "applied"
+                op.progress = plan.steps.count
+                op.updatedAt = now
+                var completed = change
+                completed.state = .reverted
+                completed.reason = "completed after restart"
+                try store.withTransaction {
+                    try store.saveOperation(op)
+                    try store.saveChange(completed)
+                    try store.appendEvent(
+                        EventRecord(
+                            time: now,
+                            ruleID: change.ruleID,
+                            unit: change.unit,
+                            kind: "reverted",
+                            result: "ok",
+                            detail: "recovered"
+                        )
+                    )
+                }
+                var closedTracker = tracker
+                closedTracker.markReverted()
+                trackers[change.ruleID, default: [:]][change.unit] = closedTracker
+                cancelDeadline(ruleID: change.ruleID, unit: change.unit)
+            } else if current.digest == plan.candidateDigest {
+                resumable.append(change.id)
+            } else {
+                op = try await markInterrupted(change, operation: op)
+            }
+        }
+
+        // 3. Mark loaded so reconcileAll and the helpers below are usable.
         loaded = true
-        // Rebuild timers for pending changes whose deadline is still in the future; expired ones are left alone.
-        let now = await clock.now()
+
+        // 4. Compare persisted baselines with the current tree. A candidate that only changed while offline
+        //    cannot be reverted at an already-passed deadline; it becomes a conflict for the user to re-check.
+        let reconcileNow = await clock.now()
+        let generationsBefore = pendingGenerations()
+        try await reconcileAll()
+        try await conflictExpiredChanges(
+            generationsBefore: generationsBefore,
+            now: reconcileNow,
+            reason: "deadline passed while offline and the candidate changed; re-check to decide"
+        )
+
+        // 5. Rebuild every timer, expired or not: an expired sleep returns at once and handleDeadline decides
+        //    between restoring and conflicting. Conflicted changes stay parked until re-check.
         for (ruleID, trackerMap) in trackers {
             for (unit, tracker) in trackerMap {
                 guard !tracker.isClean,
                       let changeID = tracker.changeID,
                       let deadline = tracker.deadline,
-                      deadline > now
+                      let stored = try? store.change(id: changeID),
+                      stored.state != .conflict
                 else { continue }
                 scheduleDeadline(ruleID: ruleID, unit: unit, changeID: changeID, deadline: deadline)
+            }
+        }
+
+        // 6. Continue restorable reverts.
+        for changeID in resumable {
+            guard let change = try? store.change(id: changeID) else { continue }
+            _ = try? await performRevert(
+                ruleID: change.ruleID,
+                unit: change.unit,
+                changeID: changeID,
+                trigger: "resumed after restart"
+            )
+            let now = await clock.now()
+            // The abandoned operation is superseded by the new one performRevert just recorded.
+            for var stale in (try? store.operations(changeID: changeID)) ?? [] where stale.result == nil {
+                stale.result = "interrupted"
+                stale.updatedAt = now
+                try? store.saveOperation(stale)
             }
         }
     }
@@ -194,9 +292,18 @@ public actor ProtectionActor {
             )
             try store.saveRule(record)
             for rel in unitPaths {
-                let unit = try capture(rule: rule, unit: rel)
-                captured[rel] = unit
-                try store.saveManifest(unit.manifest, contents: unit.contents)
+                let unit: CapturedUnit
+                if policy == .monitor {
+                    // Monitor stores metadata only: no content objects (PRD 1.3 / 5.1).
+                    let manifest = try scanOnly(rule: rule, unit: rel)
+                    unit = CapturedUnit(manifest: manifest, contents: [:])
+                    captured[rel] = unit
+                    try store.saveManifest(manifest)
+                } else {
+                    unit = try capture(rule: rule, unit: rel)
+                    captured[rel] = unit
+                    try store.saveManifest(unit.manifest, contents: unit.contents)
+                }
                 try store.saveUnit(
                     UnitRecord(
                         ruleID: rule.id,
@@ -250,7 +357,11 @@ public actor ProtectionActor {
         )
         unitRecords[rule.id] = unitMap
         trackers[rule.id] = trackerMap
-        await refreshWatcherIfNeeded()
+        if watchingRequested && watcher == nil {
+            try await startWatching()
+        } else {
+            await refreshWatcherIfNeeded()
+        }
         return status(for: rule.id)
     }
 
@@ -296,6 +407,11 @@ public actor ProtectionActor {
             planned.insert("")
         }
 
+        if record.rule.policy == .monitor {
+            try await reconcileMonitor(ruleID: id, planned: planned.sorted(), now: now)
+            return
+        }
+
         for rel in planned.sorted() {
             let exists = unitExists(rule: record.rule, unit: rel)
             let current: Manifest
@@ -333,6 +449,8 @@ public actor ProtectionActor {
             }
 
             let transition = tracker.observe(current: current, at: now)
+            // Publish the tracker before scheduling so the deadline records the post-observe generation.
+            trackers[id, default: [:]][rel] = tracker
             switch transition {
             case .opened(let changeID):
                 var newUnitRecord: UnitRecord?
@@ -395,6 +513,11 @@ public actor ProtectionActor {
                         )
                     )
                 }
+                // Track the candidate the armed deadline will revert; the timer itself is untouched. A change
+                // first observed at or after the deadline is not covered by the armed window and must conflict.
+                if tracker.deadline.map({ $0 > now }) ?? true {
+                    deadlineGenerations[id, default: [:]][rel] = tracker.generation
+                }
             case .externallyReverted(let changeID):
                 guard var changeRecord = try store.change(id: changeID) else {
                     throw GateFSError.storageFailure("active change record missing")
@@ -417,7 +540,6 @@ public actor ProtectionActor {
             case .clean, .accepted:
                 break
             }
-            trackers[id, default: [:]][rel] = tracker
         }
 
         record.lastReconcileAt = now
@@ -431,6 +553,84 @@ public actor ProtectionActor {
         for id in ids {
             try await reconcile(id)
         }
+    }
+
+    /// PRD 5.4 state chart: Conflict -> Pending after the user looked at the tree again. Re-scans; if the tree already equals the baseline the change closes as externally reverted, otherwise it returns to pending and (auto-revert) gets a fresh window from now.
+    public func recheck(_ changeID: UUID) async throws -> ChangeSummary {
+        try requireLoaded()
+        guard let record = try store.change(id: changeID) else {
+            throw GateFSError.invalidArgument("unknown change")
+        }
+        guard record.state == .conflict else {
+            throw GateFSError.invalidArgument("change is not in conflict")
+        }
+        guard let rule = ruleRecords[record.ruleID]?.rule else {
+            throw GateFSError.invalidArgument("unknown rule")
+        }
+        try await reconcile(record.ruleID)
+
+        guard let updated = try store.change(id: changeID) else {
+            throw GateFSError.invalidArgument("unknown change")
+        }
+        // The reconcile closed the change (externally reverted or otherwise resolved): report that outcome.
+        guard trackers[record.ruleID]?[record.unit]?.changeID == changeID else {
+            clearRestoreFailureReasons(ruleID: record.ruleID)
+            return try summary(for: updated, rule: rule).summary
+        }
+
+        let now = await clock.now()
+        let newDeadline = rule.policy.revertDelay.map { now.addingTimeInterval(TimeInterval($0)) }
+        var pendingRecord = updated
+        pendingRecord.state = .pending
+        pendingRecord.reason = nil
+        pendingRecord.deadline = newDeadline
+
+        if let tracker = trackers[record.ruleID]?[record.unit], let candidate = tracker.candidate {
+            var refreshed = UnitChangeTracker(rule: rule, unit: record.unit, baseline: tracker.baseline)
+            refreshed.restorePending(
+                changeID: changeID,
+                generation: tracker.generation,
+                candidate: candidate,
+                firstSeen: pendingRecord.firstSeen,
+                deadline: newDeadline
+            )
+            trackers[record.ruleID, default: [:]][record.unit] = refreshed
+        }
+        try store.saveChange(pendingRecord)
+        try store.appendEvent(
+            EventRecord(
+                time: now,
+                ruleID: record.ruleID,
+                unit: record.unit,
+                kind: "rechecked",
+                result: "ok"
+            )
+        )
+        scheduleDeadline(ruleID: record.ruleID, unit: record.unit, changeID: changeID, deadline: newDeadline)
+        clearRestoreFailureReasons(ruleID: record.ruleID)
+        return try summary(for: pendingRecord, rule: rule).summary
+    }
+
+    /// Re-scans a degraded rule and returns it to running when its root is back and readable.
+    public func repair(ruleID: UUID) async throws -> RuleStatus {
+        try requireLoaded()
+        guard var record = ruleRecords[ruleID] else {
+            throw GateFSError.invalidArgument("unknown rule")
+        }
+        guard record.health == .degraded else {
+            throw GateFSError.invalidArgument("rule is not degraded")
+        }
+        guard let rootAttributes = try? PathInspector.attributes(atPath: record.rule.path),
+              rootAttributes.identity.description == record.rootIdentity
+        else {
+            throw GateFSError.ioFailure("root still replaced: \(record.rule.path)")
+        }
+        record.health = .running
+        record.reasons = []
+        try store.saveRule(record)
+        ruleRecords[ruleID] = record
+        try await reconcile(ruleID)
+        return status(for: ruleID)
     }
 
     /// Active changes (pending / checking / applying / conflict), oldest first.
@@ -505,6 +705,16 @@ public actor ProtectionActor {
         ruleRecords.removeValue(forKey: ruleID)
         unitRecords.removeValue(forKey: ruleID)
         trackers.removeValue(forKey: ruleID)
+        deadlineGenerations.removeValue(forKey: ruleID)
+        if ruleRecords.isEmpty {
+            // Nothing left to watch; `watchingRequested` stays true so the next register re-arms the watcher.
+            watcher?.cancel()
+            watcher = nil
+            eventTask?.cancel()
+            eventTask = nil
+            patrolTask?.cancel()
+            patrolTask = nil
+        }
     }
 
     /// Advances a ManualClock; with any other clock throws GateFSError.unsupported("clock is not adjustable").
@@ -643,5 +853,170 @@ public actor ProtectionActor {
         if !reasons.contains(reason) {
             reasons.append(reason)
         }
+    }
+
+    // MARK: - Monitor reconcile
+
+    /// Monitor mode only records metadata: no change records, no deadlines, no content objects (PRD 5.1).
+    private func reconcileMonitor(ruleID: UUID, planned: [String], now: Date) async throws {
+        guard var record = ruleRecords[ruleID] else {
+            throw GateFSError.invalidArgument("unknown rule")
+        }
+        let rule = record.rule
+        for rel in planned {
+            let current: Manifest
+            if unitExists(rule: rule, unit: rel) {
+                do {
+                    current = try scanOnly(rule: rule, unit: rel)
+                } catch let error as GateFSError {
+                    try store.appendEvent(
+                        EventRecord(
+                            time: now,
+                            ruleID: ruleID,
+                            unit: rel,
+                            kind: "unit-unreadable",
+                            result: error.code
+                        )
+                    )
+                    Self.appendReason(Self.message(of: error), to: &record.reasons)
+                    continue
+                }
+            } else {
+                current = .empty
+            }
+
+            let last: Manifest
+            if let baselineDigest = unitRecords[ruleID]?[rel]?.baselineDigest {
+                last = try storedManifest(baselineDigest)
+            } else {
+                last = .empty
+            }
+
+            if current.digest != last.digest {
+                let diff = ManifestDiff.compare(baseline: last, candidate: current)
+                try store.appendEvent(
+                    EventRecord(
+                        time: now,
+                        ruleID: ruleID,
+                        unit: rel,
+                        kind: "monitor-change",
+                        result: "ok",
+                        detail: "+\(diff.added) ~\(diff.modified) -\(diff.removed)"
+                    )
+                )
+            }
+
+            let generation = unitRecords[ruleID]?[rel]?.generation ?? 0
+            let updatedUnit = UnitRecord(
+                ruleID: ruleID,
+                relativePath: rel,
+                baselineDigest: current.digest,
+                generation: generation
+            )
+            try store.saveUnit(updatedUnit)
+            unitRecords[ruleID, default: [:]][rel] = updatedUnit
+            try store.saveManifest(current)
+            trackers[ruleID, default: [:]][rel] = UnitChangeTracker(rule: rule, unit: rel, baseline: current)
+        }
+        record.lastReconcileAt = now
+        try store.saveRule(record)
+        ruleRecords[ruleID] = record
+    }
+
+    // MARK: - Recovery helpers
+
+    /// Generation of every non-clean tracker before a reconcile, used to detect candidates that changed
+    /// while events were missed (offline or asleep).
+    func pendingGenerations() -> [UUID: [String: UInt64]] {
+        var snapshot: [UUID: [String: UInt64]] = [:]
+        for (ruleID, trackerMap) in trackers {
+            var generations: [String: UInt64] = [:]
+            for (unit, tracker) in trackerMap where !tracker.isClean {
+                generations[unit] = tracker.generation
+            }
+            if !generations.isEmpty {
+                snapshot[ruleID] = generations
+            }
+        }
+        return snapshot
+    }
+
+    /// Turns pending changes whose deadline has passed while their candidate changed since `generationsBefore`
+    /// into conflicts; the new candidate was never shown to the user and must not be reverted blindly.
+    func conflictExpiredChanges(
+        generationsBefore: [UUID: [String: UInt64]],
+        now: Date,
+        reason: String
+    ) async throws {
+        for (ruleID, trackerMap) in trackers {
+            for (unit, tracker) in trackerMap {
+                guard !tracker.isClean,
+                      let changeID = tracker.changeID,
+                      let deadline = tracker.deadline,
+                      deadline <= now
+                else { continue }
+                guard let stored = try store.change(id: changeID), stored.state != .conflict else { continue }
+                if tracker.generation != generationsBefore[ruleID]?[unit] {
+                    try await markConflict(stored, reason: reason)
+                }
+            }
+        }
+    }
+
+    /// Marks an interrupted operation and its change as an explicit conflict (PRD 6.1 step 2).
+    func markInterrupted(_ change: ChangeRecord, operation: OperationRecord) async throws -> OperationRecord {
+        var op = operation
+        let now = await clock.now()
+        op.result = "interrupted"
+        op.updatedAt = now
+        var conflicted = change
+        conflicted.state = .conflict
+        conflicted.reason = "interrupted restore left the tree in an unexpected state"
+        try store.withTransaction {
+            try store.saveOperation(op)
+            try store.saveChange(conflicted)
+            try store.appendEvent(
+                EventRecord(
+                    time: now,
+                    ruleID: change.ruleID,
+                    unit: change.unit,
+                    kind: "conflict",
+                    result: conflicted.reason ?? "interrupted"
+                )
+            )
+        }
+        cancelDeadline(ruleID: change.ruleID, unit: change.unit)
+        return op
+    }
+
+    /// PRD 6.1 step 5: a storage or IO failure during restore stops automatic overwrites by degrading the rule.
+    func degradeRuleIfNeeded(ruleID: UUID, error: Error) throws {
+        guard let gatefsError = error as? GateFSError else { return }
+        let message: String
+        switch gatefsError {
+        case .storageFailure(let text), .ioFailure(let text):
+            message = text
+        default:
+            return
+        }
+        try degradeRule(ruleID: ruleID, reason: "restore failed: \(message)")
+    }
+
+    func degradeRule(ruleID: UUID, reason: String) throws {
+        guard var record = ruleRecords[ruleID] else { return }
+        record.health = .degraded
+        Self.appendReason(reason, to: &record.reasons)
+        try store.saveRule(record)
+        ruleRecords[ruleID] = record
+    }
+
+    /// Removes the degradation reason a failed restore added once the rule is checked again.
+    func clearRestoreFailureReasons(ruleID: UUID) {
+        guard var record = ruleRecords[ruleID] else { return }
+        let remaining = record.reasons.filter { !$0.hasPrefix("restore failed") }
+        guard remaining.count != record.reasons.count else { return }
+        record.reasons = remaining
+        try? store.saveRule(record)
+        ruleRecords[ruleID] = record
     }
 }
