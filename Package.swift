@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "GateFSStore", targets: ["GateFSStore"]),
         .library(name: "GateFSLocal", targets: ["GateFSLocal"]),
         .library(name: "GateFSEngine", targets: ["GateFSEngine"]),
+        .executable(name: "gatefs-lab", targets: ["gatefs-lab"]),
     ],
     targets: [
         .target(name: "GateFSContracts"),
@@ -31,6 +32,10 @@ let package = Package(
         .testTarget(
             name: "GateFSLocalTests",
             dependencies: ["GateFSLocal", "GateFSContracts"]
+        ),
+        .executableTarget(
+            name: "gatefs-lab",
+            dependencies: ["GateFSEngine", "GateFSContracts", "GateFSCore"]
         ),
         .testTarget(
             name: "GateFSEngineTests",
