@@ -88,6 +88,10 @@ private func run(_ arguments: [String]) -> Never {
         renderSnapshots(arguments)
     }
 
+    if arguments.first == "--uninstall" {
+        runUninstall(Array(arguments.dropFirst()))
+    }
+
     guard arguments.first == "--headless" else {
         failUsage("invalid-argument: unknown option: \(arguments.first ?? "")")
     }

@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            os: "macOS 26"
+          - runner: xcode-27
+            os: "macOS 27"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Runners ship several Xcodes side by side; pick the newest release build.
+      # Directory names only: symlinks like Xcode.app would duplicate an entry.
+      - name: Select Xcode
+        run: |
+          XCODE="$(find /Applications -maxdepth 1 -type d -name 'Xcode_*.app' | grep -viE 'beta|candidate|_rc' | sort -V | tail -1)"
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          echo "XCODE=$XCODE" >> "$GITHUB_ENV"
+
+      - name: Environment summary
+        run: |
+          {
+            echo "### Environment"
+            echo '```'
+            sw_vers
+            uname -m
+            xcodebuild -version
+            swift --version
+            diskutil info / | grep -E 'File System Personality|Volume Name' || true
+            echo "ImageVersion: ${ImageVersion:-unknown}"
+            echo "Selected Xcode: ${XCODE:-$(xcode-select -p)}"
+            echo "Matrix: ${{ matrix.os }} (runner ${{ matrix.runner }})"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build
+        run: swift build
+
+      - name: Unit tests
+        run: swift test
+
+      - name: End-to-end scripts
+        run: bash Scripts/e2e/run-all.sh
+
+      - name: Package app
+        run: ./Scripts/package_app.sh
+
+      - name: Snapshot smoke
+        run: |
+          GateFS.app/Contents/MacOS/GateFSApp --snapshot snapshots
+          ls -l snapshots/*.png
+          COUNT="$(ls snapshots/*.png | wc -l | tr -d ' ')"
+          echo "snapshots: $COUNT"
+          if [ "$COUNT" -lt 7 ]; then
+            echo "error: expected at least 7 snapshots, got $COUNT" >&2
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GateFS-${{ matrix.runner }}
+          path: |
+            GateFS.app
+            snapshots/
+          if-no-files-found: error
