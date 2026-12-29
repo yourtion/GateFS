@@ -16,6 +16,15 @@ enum Client {
             let error = response.error
             writeStderr("gatefs-lab: \(error?.code ?? "internal-error"): \(error?.message ?? "empty error response")\n")
             exit(error?.exitCode ?? 6)
+        } catch let error as IPCClientError {
+            switch error {
+            case .notRunning:
+                writeStderr("gatefs-lab: service-unavailable: lab session is not running\n")
+                exit(3)
+            case .unauthorized, .timedOut, .malformed:
+                writeStderr("gatefs-lab: io-failure: \(error)\n")
+                exit(6)
+            }
         } catch let error as GateFSError {
             writeStderr("gatefs-lab: \(error.code): \(error.message)\n")
             exit(error.exitCode)

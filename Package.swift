@@ -53,5 +53,9 @@ let package = Package(
             name: "GateFSEngineTests",
             dependencies: ["GateFSEngine", "GateFSContracts", "GateFSCore", "GateFSLocal"]
         ),
+        .testTarget(
+            name: "GateFSIPCTests",
+            dependencies: ["GateFSIPC", "GateFSContracts"]
+        ),
     ]
 )

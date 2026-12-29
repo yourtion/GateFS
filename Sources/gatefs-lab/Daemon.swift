@@ -106,14 +106,17 @@ enum Daemon {
             }
             let server = UnixSocketServer(path: SessionLayout.socket(sessionDirectory))
             let watchdog = IdleWatchdog()
-            try await server.start { request in
-                let output = try await Commands.handle(request, engine: engine)
-                if request.command == "add" {
-                    try await engine.startWatching()
-                }
-                await watchdog.touch()
-                return output
-            }
+            try await server.start(
+                handler: { request, _ in
+                    let output = try await Commands.handle(request, engine: engine)
+                    if request.command == "add" {
+                        try await engine.startWatching()
+                    }
+                    await watchdog.touch()
+                    return output
+                },
+                admit: nil
+            )
 
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(30))

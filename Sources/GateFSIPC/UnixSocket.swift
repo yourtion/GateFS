@@ -2,6 +2,13 @@ import Foundation
 import Darwin
 import GateFSContracts
 
+extension IPCErrorInfo: Error {}
+
+/// Request handler with the accepted peer's audit token (nil when capture failed).
+public typealias IPCHandler = @Sendable (IPCRequest, PeerToken?) async throws -> String
+/// Returns false to drop the connection without a reply.
+public typealias IPCAdmit = @Sendable (PeerToken?) -> Bool
+
 /// Builds a sockaddr_un for `path`; throws when the path does not fit in sun_path.
 public func makeUnixSocketAddress(_ path: String) throws -> sockaddr_un {
     var address = sockaddr_un()
@@ -28,15 +35,25 @@ public actor UnixSocketServer {
     private let path: String
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
-    private var handler: Handler?
+    private var handler: IPCHandler?
+    private var admit: IPCAdmit?
 
     public init(path: String) {
         self.path = path
     }
 
-    /// Creates, binds, secures and starts listening on the socket path.
+    /// Convenience overload: accepts every peer (the lab).
     public func start(handler: @escaping Handler) throws {
+        try start(handler: { request, _ in try await handler(request) }, admit: nil)
+    }
+
+    /// Creates, binds, secures and starts listening on the socket path.
+    ///
+    /// `admit == nil` accepts everyone. With `admit`, the peer token is captured right after accept and
+    /// a rejected peer's connection is closed before any byte of the request is read.
+    public func start(handler: @escaping IPCHandler, admit: IPCAdmit?) throws {
         self.handler = handler
+        self.admit = admit
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -82,6 +99,7 @@ public actor UnixSocketServer {
         source?.cancel()
         source = nil
         handler = nil
+        admit = nil
         if listenFD >= 0 {
             close(listenFD)
             listenFD = -1
@@ -91,6 +109,7 @@ public actor UnixSocketServer {
 
     private func acceptPending() async {
         guard listenFD >= 0, let handler else { return }
+        let admit = self.admit
         while true {
             let clientFD = accept(listenFD, nil, nil)
             if clientFD < 0 {
@@ -103,11 +122,26 @@ public actor UnixSocketServer {
             if flags >= 0 {
                 _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
             }
-            await serve(clientFD, handler: handler)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(
+                clientFD,
+                SOL_SOCKET,
+                SO_NOSIGPIPE,
+                &noSigPipe,
+                socklen_t(MemoryLayout<Int32>.size)
+            )
+
+            // Capture the peer identity right after accept, before reading any request bytes.
+            let token = PeerToken.capture(clientFD: clientFD)
+            if let admit, !admit(token) {
+                close(clientFD)
+                return
+            }
+            await serve(clientFD, handler: handler, token: token)
         }
     }
 
-    private func serve(_ clientFD: Int32, handler: Handler) async {
+    private func serve(_ clientFD: Int32, handler: IPCHandler, token: PeerToken?) async {
         defer { close(clientFD) }
         var timeout = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -116,8 +150,10 @@ public actor UnixSocketServer {
         do {
             guard let frame = try Framing.readMessage(clientFD) else { return }
             let request = try Framing.decode(IPCRequest.self, from: frame)
-            let output = try await handler(request)
+            let output = try await handler(request, token)
             response = IPCResponse(ok: true, output: output, error: nil)
+        } catch let error as IPCErrorInfo {
+            response = IPCResponse(ok: false, output: nil, error: error)
         } catch let error as GateFSError {
             response = IPCResponse(
                 ok: false,
@@ -143,21 +179,34 @@ public actor UnixSocketServer {
 /// Synchronous one-shot client for an IPC socket.
 public enum UnixSocketClient {
     /// Sends one request and waits for one response.
+    ///
+    /// Throws `IPCClientError.notRunning` when connect fails, `.unauthorized` when the server closes
+    /// the connection before sending any byte, `.timedOut` on SO_RCVTIMEO expiry, `.malformed` on
+    /// invalid response framing.
     public static func send(_ request: IPCRequest, to path: String, timeout: TimeInterval = 30) throws -> IPCResponse {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            throw GateFSError.ioFailure("socket failed: \(String(cString: strerror(errno)))")
+            throw IPCClientError.notRunning
         }
         defer { close(fd) }
 
-        var address = try makeUnixSocketAddress(path)
-        let connectResult = withUnsafePointer(to: &address) { pointer in
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let address: sockaddr_un
+        do {
+            address = try makeUnixSocketAddress(path)
+        } catch {
+            throw IPCClientError.notRunning
+        }
+        var mutableAddress = address
+        let connectResult = withUnsafePointer(to: &mutableAddress) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
                 connect(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         guard connectResult == 0 else {
-            throw GateFSError.serviceUnavailable("lab session is not running")
+            throw IPCClientError.notRunning
         }
 
         // Avoid a zero timeval: SO_RCVTIMEO of zero means "block forever".
@@ -166,15 +215,72 @@ public enum UnixSocketClient {
         var receiveTimeout = timeval(tv_sec: seconds, tv_usec: microseconds == 0 && seconds == 0 ? 1000 : microseconds)
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-        try Framing.writeAll(fd, try Framing.encode(request))
-
-        guard let frame = try Framing.readMessage(fd) else {
-            throw GateFSError.ioFailure("connection closed before response")
+        let outgoing: Data
+        do {
+            outgoing = try Framing.encode(request)
+        } catch {
+            throw IPCClientError.malformed
         }
+        do {
+            try Framing.writeAll(fd, outgoing)
+        } catch {
+            // The server closed the connection before replying (for example, it did not admit us).
+            throw IPCClientError.unauthorized
+        }
+
+        let frame = try readResponseFrame(fd)
         do {
             return try Framing.decode(IPCResponse.self, from: frame)
         } catch {
-            throw GateFSError.ioFailure("invalid response: \(error)")
+            throw IPCClientError.malformed
         }
+    }
+
+    private static func readResponseFrame(_ fd: Int32) throws -> Data {
+        // EOF or reset before the length prefix: the peer was not admitted.
+        guard let header = try readExact(fd, 4) else {
+            throw IPCClientError.unauthorized
+        }
+        let bytes = [UInt8](header)
+        let length = (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
+        guard length <= UInt32(Framing.maxMessageLength) else {
+            throw IPCClientError.malformed
+        }
+        guard let body = try readExact(fd, Int(length)) else {
+            throw IPCClientError.malformed
+        }
+        var frame = Data(capacity: 4 + Int(length))
+        frame.append(header)
+        frame.append(body)
+        return frame
+    }
+
+    /// Reads exactly `count` bytes; returns nil when the stream ends (or errors) before any byte.
+    /// Partial reads followed by EOF/error, and timeouts, throw `IPCClientError`.
+    private static func readExact(_ fd: Int32, _ count: Int) throws -> Data? {
+        if count == 0 { return Data() }
+        var buffer = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let received: Int = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return read(fd, base.advanced(by: offset), count - offset)
+            }
+            if received > 0 {
+                offset += received
+                continue
+            }
+            if received == 0 {
+                if offset == 0 { return nil }
+                throw IPCClientError.malformed
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK {
+                throw IPCClientError.timedOut
+            }
+            if offset == 0 { return nil }
+            throw IPCClientError.malformed
+        }
+        return Data(buffer)
     }
 }
