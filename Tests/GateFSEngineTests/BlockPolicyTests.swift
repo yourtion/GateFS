@@ -322,3 +322,44 @@ private func cleanup(_ dir: TempDir) {
     #expect(try await engine.history().isEmpty)
     await engine.stopWatching()
 }
+
+@Test func releaseLocks_isIdempotent_andReconcileDoesNotCallOwnReleaseADrift() async throws {
+    let dir = try TempDir()
+    defer { cleanup(dir) }
+    try dir.mkdir("cfg")
+    try dir.write("cfg/a.txt", "A")
+    try dir.write("cfg/b.txt", "B")
+    try setFlags(dir.path("cfg/b.txt"), immutableBit)  // the user's own flag
+
+    let engine = try await makeEngine(state: dir.path("state"))
+    let status = try await engine.register(path: dir.path("cfg"), kind: .directory, policy: .block)
+    #expect(try flags(of: dir.path("cfg")) & immutableBit != 0)
+    #expect(try flags(of: dir.path("cfg/a.txt")) & immutableBit != 0)
+
+    // First release: the directory root and a.txt carried GateFS's bit; b.txt never did.
+    let first = try await engine.releaseLocks(ruleID: status.ruleID)
+    #expect(first.released.count == 2)
+    #expect(first.skipped.count == 1)
+    #expect(try flags(of: dir.path("cfg")) & immutableBit == 0)
+    #expect(try flags(of: dir.path("cfg/a.txt")) & immutableBit == 0)
+    #expect(try flags(of: dir.path("cfg/b.txt")) & immutableBit != 0)
+
+    // The rule reports the release right away: a rule without its bits is not "running".
+    let released = try await engine.status()
+    #expect(released.rules.first?.health == .degraded)
+    #expect(released.rules.first?.reasons.contains { $0.contains("rolled back") } == true)
+
+    // A second release counts nothing: released records are no longer part of the plan.
+    let second = try await engine.releaseLocks(ruleID: status.ruleID)
+    #expect(second.released.isEmpty)
+    #expect(second.skipped.count == 1)
+
+    // A reconcile after the release must not call GateFS's own removal a "lock lost" drift,
+    // nor flip the rule back to running.
+    try await engine.reconcile(status.ruleID)
+    let after = try await engine.status()
+    let rule = try #require(after.rules.first)
+    #expect(rule.health == .degraded)
+    #expect(!rule.reasons.contains { $0.contains("lock lost") })
+    #expect(rule.reasons.contains { $0.contains("rolled back") })
+}

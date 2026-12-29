@@ -655,8 +655,12 @@ public actor ProtectionActor {
     /// Rebuilds a lock plan from persisted lock records; skips malformed identities.
     func lockPlan(for record: RuleRecord) throws -> LockPlan {
         let records = try store.locks(ruleID: record.rule.id)
+        // Released entries no longer carry GateFS's bit. Keeping them would make verify() report a
+        // drift for a lock GateFS itself removed, and a second release() would count them again.
         let entries = records.compactMap { stored -> LockEntry? in
-            guard let identity = ObjectIdentity(string: stored.identity) else { return nil }
+            guard stored.phase != "released", let identity = ObjectIdentity(string: stored.identity) else {
+                return nil
+            }
             let absolute = stored.path.isEmpty
                 ? record.rule.path
                 : record.rule.path + "/" + stored.path
@@ -1242,7 +1246,7 @@ public actor ProtectionActor {
 
     private func releaseLocks(for record: RuleRecord) throws -> LockReleaseOutcome {
         let plan = try lockPlan(for: record)
-        return try lockManager.release(plan) { entry, released in
+        let outcome = try lockManager.release(plan) { entry, released in
             guard released else { return }
             try? self.store.saveLock(
                 LockRecord(
@@ -1255,6 +1259,24 @@ public actor ProtectionActor {
                 )
             )
         }
+        try markRolledBack(record.rule.id)
+        return outcome
+    }
+
+    /// A block rule whose bits GateFS released protects nothing any more. It stays registered but is
+    /// reported degraded, so a later reconcile cannot present it as running again.
+    private func markRolledBack(_ ruleID: UUID) throws {
+        guard var stored = ruleRecords[ruleID] else { return }
+        stored.health = .degraded
+        var reasons = LockManager.knownLimitations
+        for reason in stored.reasons
+        where !LockManager.knownLimitations.contains(reason) && !reason.hasPrefix(Self.lockLostPrefix) {
+            Self.appendReason(reason, to: &reasons)
+        }
+        Self.appendReason(Self.blockRolledBackReason, to: &reasons)
+        stored.reasons = reasons
+        try store.saveRule(stored)
+        ruleRecords[ruleID] = stored
     }
 
     /// Release for every block rule (quit / uninstall path). Rules stay registered.
@@ -1265,20 +1287,7 @@ public actor ProtectionActor {
             .filter { $0.rule.policy == .block }
             .sorted { $0.rule.createdAt < $1.rule.createdAt }
         for record in blockRecords {
-            let outcome = try releaseLocks(for: record)
-            outcomes[record.rule.id] = outcome
-            if var stored = ruleRecords[record.rule.id] {
-                stored.health = .degraded
-                var reasons = LockManager.knownLimitations
-                for reason in stored.reasons
-                where !LockManager.knownLimitations.contains(reason) && !reason.hasPrefix(Self.lockLostPrefix) {
-                    Self.appendReason(reason, to: &reasons)
-                }
-                Self.appendReason(Self.blockRolledBackReason, to: &reasons)
-                stored.reasons = reasons
-                try store.saveRule(stored)
-                ruleRecords[record.rule.id] = stored
-            }
+            outcomes[record.rule.id] = try releaseLocks(for: record)
         }
         return outcomes
     }
