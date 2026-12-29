@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import GateFSContracts
+import GateFSIPC
 
 /// Persisted metadata for one lab session, keyed by token under ~/.cache/gatefs-lab/.
 struct SessionMetadata: Codable, Sendable {
@@ -102,7 +103,7 @@ enum SessionStore {
         if kill(pid, 0) != 0 && errno == ESRCH { return false }
         // kill(pid, 0) succeeded or returned EPERM: the process exists. Confirm the socket answers.
         guard let response = try? UnixSocketClient.send(
-            LabRequest(command: "root", arguments: []),
+            IPCRequest(command: "root", arguments: []),
             to: SessionLayout.socket(metadata.sessionDirectory),
             timeout: 1
         ) else {

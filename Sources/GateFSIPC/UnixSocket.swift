@@ -3,7 +3,7 @@ import Darwin
 import GateFSContracts
 
 /// Builds a sockaddr_un for `path`; throws when the path does not fit in sun_path.
-func makeUnixSocketAddress(_ path: String) throws -> sockaddr_un {
+public func makeUnixSocketAddress(_ path: String) throws -> sockaddr_un {
     var address = sockaddr_un()
     let capacity = MemoryLayout.size(ofValue: address.sun_path)
     let bytes = Array(path.utf8)
@@ -22,20 +22,20 @@ func makeUnixSocketAddress(_ path: String) throws -> sockaddr_un {
 }
 
 /// Listens on a Unix domain socket; each connection handles exactly one request and one response.
-actor UnixSocketServer {
-    typealias Handler = @Sendable (LabRequest) async throws -> String
+public actor UnixSocketServer {
+    public typealias Handler = @Sendable (IPCRequest) async throws -> String
 
     private let path: String
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
     private var handler: Handler?
 
-    init(path: String) {
+    public init(path: String) {
         self.path = path
     }
 
     /// Creates, binds, secures and starts listening on the socket path.
-    func start(handler: @escaping Handler) throws {
+    public func start(handler: @escaping Handler) throws {
         self.handler = handler
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -78,7 +78,7 @@ actor UnixSocketServer {
     }
 
     /// Cancels the dispatch source, closes the listening socket and unlinks the socket file.
-    func stop() {
+    public func stop() {
         source?.cancel()
         source = nil
         handler = nil
@@ -112,24 +112,24 @@ actor UnixSocketServer {
         var timeout = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        let response: LabResponse
+        let response: IPCResponse
         do {
             guard let frame = try Framing.readMessage(clientFD) else { return }
-            let request = try Framing.decode(LabRequest.self, from: frame)
+            let request = try Framing.decode(IPCRequest.self, from: frame)
             let output = try await handler(request)
-            response = LabResponse(ok: true, output: output, error: nil)
+            response = IPCResponse(ok: true, output: output, error: nil)
         } catch let error as GateFSError {
-            response = LabResponse(
+            response = IPCResponse(
                 ok: false,
                 output: nil,
-                error: LabErrorInfo(code: error.code, message: error.message, exitCode: error.exitCode)
+                error: IPCErrorInfo(code: error.code, message: error.message, exitCode: error.exitCode)
             )
         } catch {
             let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
-            response = LabResponse(
+            response = IPCResponse(
                 ok: false,
                 output: nil,
-                error: LabErrorInfo(code: "internal-error", message: message, exitCode: 6)
+                error: IPCErrorInfo(code: "internal-error", message: message, exitCode: 6)
             )
         }
 
@@ -140,10 +140,10 @@ actor UnixSocketServer {
     }
 }
 
-/// Synchronous one-shot client for the lab daemon socket.
-enum UnixSocketClient {
+/// Synchronous one-shot client for an IPC socket.
+public enum UnixSocketClient {
     /// Sends one request and waits for one response.
-    static func send(_ request: LabRequest, to path: String, timeout: TimeInterval = 30) throws -> LabResponse {
+    public static func send(_ request: IPCRequest, to path: String, timeout: TimeInterval = 30) throws -> IPCResponse {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw GateFSError.ioFailure("socket failed: \(String(cString: strerror(errno)))")
@@ -172,7 +172,7 @@ enum UnixSocketClient {
             throw GateFSError.ioFailure("connection closed before response")
         }
         do {
-            return try Framing.decode(LabResponse.self, from: frame)
+            return try Framing.decode(IPCResponse.self, from: frame)
         } catch {
             throw GateFSError.ioFailure("invalid response: \(error)")
         }

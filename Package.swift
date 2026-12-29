@@ -11,6 +11,9 @@ let package = Package(
         .library(name: "GateFSLocal", targets: ["GateFSLocal"]),
         .library(name: "GateFSEngine", targets: ["GateFSEngine"]),
         .executable(name: "gatefs-lab", targets: ["gatefs-lab"]),
+        .executable(name: "gatefs", targets: ["gatefs"]),
+        .executable(name: "GateFSApp", targets: ["GateFSApp"]),
+        .library(name: "GateFSIPC", targets: ["GateFSIPC"]),
     ],
     targets: [
         .target(name: "GateFSContracts"),
@@ -35,7 +38,16 @@ let package = Package(
         ),
         .executableTarget(
             name: "gatefs-lab",
-            dependencies: ["GateFSEngine", "GateFSContracts", "GateFSCore"]
+            dependencies: ["GateFSEngine", "GateFSContracts", "GateFSCore", "GateFSIPC"]
+        ),
+        // Shared local IPC: length-prefixed JSON over a POSIX AF_UNIX socket.
+        .target(name: "GateFSIPC", dependencies: ["GateFSContracts"]),
+        // Read-only CLI; talks to the app over GateFSIPC.
+        .executableTarget(name: "gatefs", dependencies: ["GateFSContracts", "GateFSIPC"]),
+        // Menu-bar app: owns the engine and serves the CLI.
+        .executableTarget(
+            name: "GateFSApp",
+            dependencies: ["GateFSContracts", "GateFSCore", "GateFSEngine", "GateFSIPC"]
         ),
         .testTarget(
             name: "GateFSEngineTests",

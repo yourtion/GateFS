@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import GateFSContracts
+import GateFSIPC
 import GateFSCore
 import GateFSEngine
 

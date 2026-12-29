@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import GateFSContracts
+import GateFSIPC
 
 private let usageText = """
 usage: gatefs-lab <command> [options]
@@ -84,61 +85,61 @@ private func run(_ arguments: [String]) throws -> Int32 {
         guard args.positional.isEmpty else {
             throw UsageError(message: "root takes no positional arguments")
         }
-        try Client.send(LabRequest(command: "root", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "root", arguments: commandArguments), session: session)
     case "add":
         _ = try Commands.parseAdd(commandArguments)
-        try Client.send(LabRequest(command: "add", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "add", arguments: commandArguments), session: session)
     case "status":
         _ = try Commands.parseStatus(commandArguments)
-        try Client.send(LabRequest(command: "status", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "status", arguments: commandArguments), session: session)
     case "changes":
         _ = try Commands.parseChanges(commandArguments)
-        try Client.send(LabRequest(command: "changes", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "changes", arguments: commandArguments), session: session)
     case "diff":
         _ = try Commands.parseDiff(commandArguments)
-        try Client.send(LabRequest(command: "diff", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "diff", arguments: commandArguments), session: session)
     case "wait":
         _ = try Commands.parseWait(commandArguments)
-        try Client.send(LabRequest(command: "wait", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "wait", arguments: commandArguments), session: session)
     case "accept":
         _ = try Commands.parseDecision(commandArguments)
-        try Client.send(LabRequest(command: "accept", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "accept", arguments: commandArguments), session: session)
     case "revert":
         _ = try Commands.parseDecision(commandArguments)
-        try Client.send(LabRequest(command: "revert", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "revert", arguments: commandArguments), session: session)
     case "history":
         _ = try Commands.parseHistory(commandArguments)
-        try Client.send(LabRequest(command: "history", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "history", arguments: commandArguments), session: session)
     case "advance":
         _ = try Commands.parseAdvance(commandArguments)
-        try Client.send(LabRequest(command: "advance", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "advance", arguments: commandArguments), session: session)
     case "reconcile":
         try Commands.parseNoArguments(commandArguments, command: "reconcile")
-        try Client.send(LabRequest(command: "reconcile", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "reconcile", arguments: commandArguments), session: session)
     case "wake":
         try Commands.parseNoArguments(commandArguments, command: "wake")
-        try Client.send(LabRequest(command: "wake", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "wake", arguments: commandArguments), session: session)
     case "repair":
         _ = try Commands.parseSingleID(commandArguments, command: "repair")
-        try Client.send(LabRequest(command: "repair", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "repair", arguments: commandArguments), session: session)
     case "recheck":
         _ = try Commands.parseSingleID(commandArguments, command: "recheck")
-        try Client.send(LabRequest(command: "recheck", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "recheck", arguments: commandArguments), session: session)
     case "events":
         _ = try Commands.parseEvents(commandArguments)
-        try Client.send(LabRequest(command: "events", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "events", arguments: commandArguments), session: session)
     case "locks":
         _ = try Commands.parseLocks(commandArguments)
-        try Client.send(LabRequest(command: "locks", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "locks", arguments: commandArguments), session: session)
     case "unlock":
         _ = try Commands.parseSingleID(commandArguments, command: "unlock")
-        try Client.send(LabRequest(command: "unlock", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "unlock", arguments: commandArguments), session: session)
     case "release-all":
         try Commands.parseNoArguments(commandArguments, command: "release-all")
-        try Client.send(LabRequest(command: "release-all", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "release-all", arguments: commandArguments), session: session)
     case "fault":
         _ = try Commands.parseFault(commandArguments)
-        try Client.send(LabRequest(command: "fault", arguments: commandArguments), session: session)
+        try Client.send(IPCRequest(command: "fault", arguments: commandArguments), session: session)
     case "restart":
         try Commands.parseNoArguments(commandArguments, command: "restart")
         try Client.restart(session: session)

@@ -1,5 +1,6 @@
 import Foundation
 import GateFSContracts
+import GateFSIPC
 import GateFSEngine
 import GateFSStore
 
@@ -68,7 +69,7 @@ struct LocksSpec {
 
 /// Daemon-side implementation of every lab command. Each returns the text for client stdout.
 enum Commands {
-    static func handle(_ request: LabRequest, engine: ProtectionActor) async throws -> String {
+    static func handle(_ request: IPCRequest, engine: ProtectionActor) async throws -> String {
         switch request.command {
         case "root":
             return SessionLayout.root(try sessionDirectory())
@@ -590,7 +591,7 @@ enum Commands {
             let data = try JSONCodec.encoder.encode(value)
             return String(decoding: data, as: UTF8.self)
         } catch {
-            throw LabInternalError(message: "failed to encode output: \(error)")
+            throw IPCInternalError(message: "failed to encode output: \(error)")
         }
     }
 
@@ -614,7 +615,7 @@ enum Commands {
         guard let directory = ProcessInfo.processInfo.environment["GATEFS_LAB_SESSION_DIR"],
               !directory.isEmpty
         else {
-            throw LabInternalError(message: "GATEFS_LAB_SESSION_DIR is not set")
+            throw IPCInternalError(message: "GATEFS_LAB_SESSION_DIR is not set")
         }
         return directory
     }

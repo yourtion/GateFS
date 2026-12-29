@@ -1,11 +1,12 @@
 import Foundation
 import Darwin
 import GateFSContracts
+import GateFSIPC
 
 /// Short-lived CLI side of gatefs-lab: sends requests to the daemon and manages session lifecycle.
 enum Client {
     /// Sends one request over the session socket and prints the result; exits the process.
-    static func run(_ request: LabRequest, sessionDirectory: String) -> Never {
+    static func run(_ request: IPCRequest, sessionDirectory: String) -> Never {
         do {
             let response = try UnixSocketClient.send(request, to: SessionLayout.socket(sessionDirectory))
             if response.ok {
@@ -25,7 +26,7 @@ enum Client {
     }
 
     /// Resolves the session metadata and forwards one command to its daemon.
-    static func send(_ request: LabRequest, session token: String) throws -> Never {
+    static func send(_ request: IPCRequest, session token: String) throws -> Never {
         let metadata = try SessionStore.load(token)
         run(request, sessionDirectory: metadata.sessionDirectory)
     }
@@ -127,7 +128,7 @@ enum Client {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if let response = try? UnixSocketClient.send(
-                LabRequest(command: "root", arguments: []),
+                IPCRequest(command: "root", arguments: []),
                 to: socketPath,
                 timeout: 1
             ), response.ok {
@@ -157,7 +158,7 @@ enum Client {
         let metadata = try SessionStore.load(token)
 
         _ = try? UnixSocketClient.send(
-            LabRequest(command: "stop", arguments: []),
+            IPCRequest(command: "stop", arguments: []),
             to: SessionLayout.socket(metadata.sessionDirectory),
             timeout: 2
         )
@@ -187,7 +188,7 @@ enum Client {
 
         if metadata.pid > 0 && isAlive(metadata.pid) {
             _ = try? UnixSocketClient.send(
-                LabRequest(command: "restart", arguments: []),
+                IPCRequest(command: "restart", arguments: []),
                 to: socketPath,
                 timeout: 2
             )
@@ -240,7 +241,7 @@ enum Client {
         let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
             if let response = try? UnixSocketClient.send(
-                LabRequest(command: "root", arguments: []),
+                IPCRequest(command: "root", arguments: []),
                 to: socketPath,
                 timeout: 1
             ), response.ok {

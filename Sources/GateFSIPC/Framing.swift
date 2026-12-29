@@ -2,36 +2,57 @@ import Foundation
 import Darwin
 import GateFSContracts
 
-/// One request sent from a CLI client to the daemon.
-struct LabRequest: Codable, Sendable {
-    let command: String
+/// One request sent from an IPC client to the serving process.
+public struct IPCRequest: Codable, Sendable {
+    public let command: String
     /// The raw positional arguments and options following the command.
-    let arguments: [String]
+    public let arguments: [String]
+
+    public init(command: String, arguments: [String]) {
+        self.command = command
+        self.arguments = arguments
+    }
 }
 
-/// The wire-level error a daemon returns instead of a successful output string.
-struct LabErrorInfo: Codable, Sendable {
-    let code: String
-    let message: String
-    let exitCode: Int32
+/// The wire-level error a serving process returns instead of a successful output string.
+public struct IPCErrorInfo: Codable, Sendable {
+    public let code: String
+    public let message: String
+    public let exitCode: Int32
+
+    public init(code: String, message: String, exitCode: Int32) {
+        self.code = code
+        self.message = message
+        self.exitCode = exitCode
+    }
 }
 
 /// The wire-level response for one request.
-struct LabResponse: Codable, Sendable {
-    let ok: Bool
-    let output: String?
-    let error: LabErrorInfo?
+public struct IPCResponse: Codable, Sendable {
+    public let ok: Bool
+    public let output: String?
+    public let error: IPCErrorInfo?
+
+    public init(ok: Bool, output: String?, error: IPCErrorInfo?) {
+        self.ok = ok
+        self.output = output
+        self.error = error
+    }
 }
 
 /// Internal failure without a GateFSError case; surfaces to clients as internal-error / exit 6.
-struct LabInternalError: Error, LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
+public struct IPCInternalError: Error, LocalizedError {
+    public let message: String
+    public var errorDescription: String? { message }
+
+    public init(message: String) {
+        self.message = message
+    }
 }
 
 extension GateFSError {
     /// The human-readable payload carried by the error.
-    var message: String {
+    public var message: String {
         switch self {
         case .invalidArgument(let message),
              .unsupported(let message),
@@ -49,12 +70,12 @@ extension GateFSError {
 }
 
 /// Length-prefixed UTF-8 JSON messages: 4-byte big-endian UInt32 length followed by the JSON body.
-enum Framing {
+public enum Framing {
     /// Upper bound for a single message; anything larger is treated as a corrupted stream.
-    static let maxMessageLength = 16 * 1024 * 1024
+    public static let maxMessageLength = 16 * 1024 * 1024
 
     /// Encodes a value as a complete frame (length prefix + JSON body).
-    static func encode<T: Encodable>(_ value: T) throws -> Data {
+    public static func encode<T: Encodable>(_ value: T) throws -> Data {
         let payload: Data
         do {
             payload = try JSONCodec.encoder.encode(value)
@@ -75,7 +96,7 @@ enum Framing {
     }
 
     /// Decodes a complete frame (length prefix + JSON body) produced by `encode`.
-    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    public static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         guard data.count >= 4 else {
             throw GateFSError.ioFailure("frame too short")
         }
@@ -92,7 +113,7 @@ enum Framing {
     }
 
     /// Reads exactly `count` bytes from `fd`; returns nil on EOF before any byte was read.
-    static func readExactly(_ fd: Int32, _ count: Int) throws -> Data? {
+    public static func readExactly(_ fd: Int32, _ count: Int) throws -> Data? {
         if count == 0 { return Data() }
         var buffer = [UInt8](repeating: 0, count: count)
         var offset = 0
@@ -116,7 +137,7 @@ enum Framing {
     }
 
     /// Reads one complete message (length prefix + body); returns nil when the peer closes cleanly.
-    static func readMessage(_ fd: Int32) throws -> Data? {
+    public static func readMessage(_ fd: Int32) throws -> Data? {
         guard let header = try readExactly(fd, 4) else { return nil }
         let length = decodeLength(header)
         guard length <= UInt32(maxMessageLength) else {
@@ -132,7 +153,7 @@ enum Framing {
     }
 
     /// Writes all bytes of `data` to `fd`.
-    static func writeAll(_ fd: Int32, _ data: Data) throws {
+    public static func writeAll(_ fd: Int32, _ data: Data) throws {
         if data.isEmpty { return }
         var offset = 0
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Void in
