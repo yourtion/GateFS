@@ -14,6 +14,8 @@ public actor ProtectionActor {
     let store: StateStore
     let scanner: GateFSLocal.Scanner
     let clock: any EngineClock
+    /// Internal so tests can inject `failingPath`; production uses the default instance.
+    var lockManager = LockManager()
     private let stateDirectory: String
     private let lock: StateDirectoryLock
 
@@ -145,6 +147,9 @@ public actor ProtectionActor {
             }
         }
 
+        // 1b. Block rules: verify persisted locks, resume an interrupted apply, or surface a rolled-back lock.
+        try await loadBlockRules()
+
         // 2. Unfinished restore operations (PRD 6.1 step 2): record the real outcome, resume only when the
         //    tree still equals the expected old value, otherwise surface a conflict.
         var resumable: [UUID] = []
@@ -264,10 +269,6 @@ public actor ProtectionActor {
     public func register(path: String, kind: TargetKind, policy: Policy) async throws -> RuleStatus {
         try requireLoaded()
         let preflight = try Preflight.inspect(path: path, kind: kind, stateDirectory: stateDirectory)
-
-        if policy == .block {
-            throw GateFSError.unsupported("block policy is not available yet")
-        }
         let canonicalPath = preflight.canonicalPath
         if try store.rule(atPath: canonicalPath) != nil {
             throw GateFSError.invalidArgument("path already managed: \(canonicalPath)")
@@ -299,6 +300,16 @@ public actor ProtectionActor {
             unitPaths = names.sorted()
         case .directory, .file:
             unitPaths = [""]
+        }
+
+        if policy == .block {
+            return try await registerBlock(
+                rule: rule,
+                preflight: preflight,
+                unitPaths: unitPaths,
+                warnings: warnings,
+                now: now
+            )
         }
 
         var captured: [String: CapturedUnit] = [:]
@@ -387,6 +398,356 @@ public actor ProtectionActor {
         return status(for: rule.id)
     }
 
+    // MARK: - Block policy
+
+    /// Registers a block rule: plan the lock set, persist baseline metadata plus lock records, apply, verify.
+    /// On a partial failure everything applied by this call is rolled back and the rule stays registered as degraded.
+    private func registerBlock(
+        rule: Rule,
+        preflight: PreflightResult,
+        unitPaths: [String],
+        warnings: [String],
+        now: Date
+    ) async throws -> RuleStatus {
+        let plan = try lockManager.plan(ruleID: rule.id, root: preflight.canonicalPath, kind: rule.kind)
+        let knownLimitations = LockManager.knownLimitations
+        var manifests: [String: Manifest] = [:]
+
+        try store.withTransaction {
+            let record = RuleRecord(
+                rule: rule,
+                rootIdentity: preflight.identity.description,
+                health: .initializing,
+                reasons: knownLimitations,
+                lastReconcileAt: now
+            )
+            try store.saveRule(record)
+            for rel in unitPaths {
+                // Block rules store metadata only: no content objects (PRD 1.3 / 5.1).
+                let manifest = try scanOnly(rule: rule, unit: rel)
+                manifests[rel] = manifest
+                try store.saveManifest(manifest)
+                try store.saveUnit(
+                    UnitRecord(
+                        ruleID: rule.id,
+                        relativePath: rel,
+                        baselineDigest: manifest.digest,
+                        generation: 0
+                    )
+                )
+            }
+            for entry in plan.entries {
+                try store.saveLock(
+                    LockRecord(
+                        ruleID: rule.id,
+                        path: entry.relativePath,
+                        identity: entry.identity.description,
+                        originalFlags: entry.originalFlags,
+                        appliedMask: entry.appliedMask,
+                        phase: "planned"
+                    )
+                )
+            }
+        }
+
+        var outcome: LockApplyOutcome
+        do {
+            outcome = try lockManager.apply(plan) { entry, applied in
+                try? self.store.saveLock(
+                    LockRecord(
+                        ruleID: rule.id,
+                        path: entry.relativePath,
+                        identity: entry.identity.description,
+                        originalFlags: entry.originalFlags,
+                        appliedMask: entry.appliedMask,
+                        phase: applied ? "applied" : "planned"
+                    )
+                )
+            }
+        } catch let error as GateFSError {
+            guard let first = plan.entries.first else { throw error }
+            outcome = LockApplyOutcome(
+                applied: [],
+                failed: (entry: first, error: error),
+                rolledBack: [],
+                rollbackFailures: []
+            )
+        }
+
+        if outcome.failed != nil {
+            let reason = Self.lockFailureReason(outcome)
+            let degraded = RuleRecord(
+                rule: rule,
+                rootIdentity: preflight.identity.description,
+                health: .degraded,
+                reasons: knownLimitations + [reason],
+                lastReconcileAt: now
+            )
+            populateBlockMemory(rule: rule, record: degraded, unitPaths: unitPaths, manifests: manifests)
+            try markLockRecordsFailed(ruleID: rule.id, outcome: outcome, now: now)
+            try store.saveRule(degraded)
+            if watchingRequested && watcher == nil {
+                try? await startWatching()
+            } else {
+                await refreshWatcherIfNeeded()
+            }
+            throw GateFSError.ioFailure(reason)
+        }
+
+        let running = RuleRecord(
+            rule: rule,
+            rootIdentity: preflight.identity.description,
+            health: .running,
+            reasons: knownLimitations,
+            lastReconcileAt: now
+        )
+        try store.withTransaction {
+            try store.saveRule(running)
+            try store.appendEvent(
+                EventRecord(
+                    time: now,
+                    ruleID: rule.id,
+                    unit: nil,
+                    kind: "rule-locked",
+                    result: "ok"
+                )
+            )
+        }
+        populateBlockMemory(rule: rule, record: running, unitPaths: unitPaths, manifests: manifests)
+        if watchingRequested && watcher == nil {
+            try await startWatching()
+        } else {
+            await refreshWatcherIfNeeded()
+        }
+        return status(for: rule.id)
+    }
+
+    /// Rebuilds block rule state on startup: verify intact locks, resume an interrupted apply, or surface a
+    /// previous rollback. Never silently re-locks objects that were recorded as rolled back.
+    private func loadBlockRules() async throws {
+        let now = await clock.now()
+        let blockIDs = ruleRecords.values
+            .filter { $0.rule.policy == .block }
+            .map(\.rule.id)
+        for id in blockIDs {
+            guard var record = ruleRecords[id] else { continue }
+            let locks = try store.locks(ruleID: id)
+            if locks.isEmpty { continue }
+
+            if locks.allSatisfy({ $0.phase == "applied" }) {
+                let plan = try lockPlan(for: record)
+                let drifts = lockManager.verify(plan)
+                if !drifts.isEmpty {
+                    var reasons = LockManager.knownLimitations
+                    for drift in drifts {
+                        Self.appendReason(Self.lockLostReason(drift), to: &reasons)
+                    }
+                    record.health = .degraded
+                    record.reasons = reasons
+                    try store.saveRule(record)
+                    ruleRecords[id] = record
+                }
+                continue
+            }
+
+            if locks.contains(where: { $0.phase == "planned" }) {
+                let plan = try lockPlan(for: record)
+                var outcome: LockApplyOutcome
+                do {
+                    outcome = try lockManager.apply(plan) { entry, applied in
+                        try? self.store.saveLock(
+                            LockRecord(
+                                ruleID: id,
+                                path: entry.relativePath,
+                                identity: entry.identity.description,
+                                originalFlags: entry.originalFlags,
+                                appliedMask: entry.appliedMask,
+                                phase: applied ? "applied" : "planned"
+                            )
+                        )
+                    }
+                } catch let error as GateFSError {
+                    guard let first = plan.entries.first else { throw error }
+                    outcome = LockApplyOutcome(
+                        applied: [],
+                        failed: (entry: first, error: error),
+                        rolledBack: [],
+                        rollbackFailures: []
+                    )
+                }
+                if outcome.failed != nil {
+                    _ = try degradeForLockFailure(ruleID: id, outcome: outcome, now: now)
+                } else {
+                    for var stored in try store.locks(ruleID: id) where stored.phase != "applied" {
+                        stored.phase = "applied"
+                        try store.saveLock(stored)
+                    }
+                    record.health = .running
+                    record.reasons = LockManager.knownLimitations
+                    try store.saveRule(record)
+                    ruleRecords[id] = record
+                }
+                continue
+            }
+
+            var reasons = LockManager.knownLimitations
+            for reason in record.reasons
+            where !LockManager.knownLimitations.contains(reason) {
+                Self.appendReason(reason, to: &reasons)
+            }
+            Self.appendReason(Self.blockRolledBackReason, to: &reasons)
+            record.health = .degraded
+            record.reasons = reasons
+            try store.saveRule(record)
+            ruleRecords[id] = record
+        }
+    }
+
+    /// Block rules only verify their locks; they never scan for changes or produce change records.
+    private func reconcileBlock(ruleID: UUID, record: RuleRecord, now: Date) throws {
+        var record = record
+        let plan = try lockPlan(for: record)
+        let drifts = lockManager.verify(plan)
+        if drifts.isEmpty {
+            let otherReasons = record.reasons.filter {
+                !$0.hasPrefix(Self.lockLostPrefix) && !LockManager.knownLimitations.contains($0)
+            }
+            record.reasons = LockManager.knownLimitations + otherReasons
+            if otherReasons.isEmpty {
+                record.health = .running
+            }
+        } else {
+            var reasons = LockManager.knownLimitations
+            for drift in drifts {
+                Self.appendReason(Self.lockLostReason(drift), to: &reasons)
+            }
+            record.health = .degraded
+            record.reasons = reasons
+            try store.appendEvent(
+                EventRecord(
+                    time: now,
+                    ruleID: ruleID,
+                    unit: nil,
+                    kind: "lock-drift",
+                    result: "ok",
+                    detail: reasons.dropFirst(LockManager.knownLimitations.count).joined(separator: "; ")
+                )
+            )
+        }
+        record.lastReconcileAt = now
+        try store.saveRule(record)
+        ruleRecords[ruleID] = record
+    }
+
+    /// Test seam for injecting a failing chflags path (Swift does not allow mutating actor state from outside).
+    func setLockManagerFailingPath(_ path: String?) {
+        lockManager.failingPath = path
+    }
+
+    /// Rebuilds a lock plan from persisted lock records; skips malformed identities.
+    func lockPlan(for record: RuleRecord) throws -> LockPlan {
+        let records = try store.locks(ruleID: record.rule.id)
+        let entries = records.compactMap { stored -> LockEntry? in
+            guard let identity = ObjectIdentity(string: stored.identity) else { return nil }
+            let absolute = stored.path.isEmpty
+                ? record.rule.path
+                : record.rule.path + "/" + stored.path
+            return LockEntry(
+                path: absolute,
+                relativePath: stored.path,
+                identity: identity,
+                originalFlags: stored.originalFlags,
+                appliedMask: stored.appliedMask
+            )
+        }
+        return LockPlan(ruleID: record.rule.id, entries: entries)
+    }
+
+    private func populateBlockMemory(
+        rule: Rule,
+        record: RuleRecord,
+        unitPaths: [String],
+        manifests: [String: Manifest]
+    ) {
+        var unitMap: [String: UnitRecord] = [:]
+        var trackerMap: [String: UnitChangeTracker] = [:]
+        for rel in unitPaths {
+            guard let manifest = manifests[rel] else { continue }
+            unitMap[rel] = UnitRecord(
+                ruleID: rule.id,
+                relativePath: rel,
+                baselineDigest: manifest.digest,
+                generation: 0
+            )
+            trackerMap[rel] = UnitChangeTracker(rule: rule, unit: rel, baseline: manifest)
+        }
+        ruleRecords[rule.id] = record
+        unitRecords[rule.id] = unitMap
+        trackers[rule.id] = trackerMap
+    }
+
+    private static let blockRolledBackReason = "lock was rolled back; remove and re-add the rule to retry"
+    private static let lockLostPrefix = "lock lost at "
+
+    private static func lockLostReason(_ drift: LockDrift) -> String {
+        "\(lockLostPrefix)\(drift.entry.relativePath): \(drift.kind.rawValue)"
+    }
+
+    private static func lockFailureReason(_ outcome: LockApplyOutcome) -> String {
+        guard let failure = outcome.failed else { return "" }
+        let label = failure.entry.relativePath.isEmpty ? failure.entry.path : failure.entry.relativePath
+        return "lock failed at \(label): \(message(of: failure.error)); rolled back"
+    }
+
+    /// Updates every lock record of the rule after a failed apply and records the rule-lock-failed event.
+    private func markLockRecordsFailed(ruleID: UUID, outcome: LockApplyOutcome, now: Date) throws {
+        guard let failure = outcome.failed else { return }
+        let rolledBackPaths = Set(outcome.rolledBack.map(\.relativePath))
+        let rollbackFailurePaths = Set(outcome.rollbackFailures.map(\.relativePath))
+        let records = try store.locks(ruleID: ruleID)
+        let reason = Self.lockFailureReason(outcome)
+        try store.withTransaction {
+            for var stored in records {
+                if rolledBackPaths.contains(stored.path) {
+                    stored.phase = "released"
+                } else if rollbackFailurePaths.contains(stored.path)
+                    || stored.path == failure.entry.relativePath
+                    || stored.phase == "planned"
+                {
+                    stored.phase = "failed"
+                }
+                try store.saveLock(stored)
+            }
+            try store.appendEvent(
+                EventRecord(
+                    time: now,
+                    ruleID: ruleID,
+                    unit: nil,
+                    kind: "rule-lock-failed",
+                    result: failure.error.code,
+                    detail: reason
+                )
+            )
+        }
+    }
+
+    /// Degrades a rule whose lock apply failed during load; returns the reason text.
+    private func degradeForLockFailure(
+        ruleID: UUID,
+        outcome: LockApplyOutcome,
+        now: Date
+    ) throws -> String {
+        let reason = Self.lockFailureReason(outcome)
+        try markLockRecordsFailed(ruleID: ruleID, outcome: outcome, now: now)
+        if var record = ruleRecords[ruleID] {
+            record.health = .degraded
+            record.reasons = LockManager.knownLimitations + [reason]
+            try store.saveRule(record)
+            ruleRecords[ruleID] = record
+        }
+        return reason
+    }
+
     /// Rescans every unit of one rule and updates change records.
     public func reconcile(_ id: UUID) async throws {
         try requireLoaded()
@@ -394,6 +755,11 @@ public actor ProtectionActor {
             throw GateFSError.invalidArgument("unknown rule")
         }
         let now = await clock.now()
+
+        if record.rule.policy == .block {
+            try reconcileBlock(ruleID: id, record: record, now: now)
+            return
+        }
 
         // Root identity drift means the rule no longer refers to the object it was created on.
         guard let rootAttributes = try? PathInspector.attributes(atPath: record.rule.path),
@@ -792,13 +1158,20 @@ public actor ProtectionActor {
     }
 
     /// Refuses with GateFSError.invalidArgument while the rule has any active change.
-    public func remove(ruleID: UUID) async throws {
+    /// For block rules, releases only the flags GateFS set before deleting the rule and returns the outcome;
+    /// non-block rules return nil.
+    @discardableResult
+    public func remove(ruleID: UUID) async throws -> LockReleaseOutcome? {
         try requireLoaded()
-        guard ruleRecords[ruleID] != nil else {
+        guard let record = ruleRecords[ruleID] else {
             throw GateFSError.invalidArgument("unknown rule")
         }
         if trackers[ruleID]?.values.contains(where: { !$0.isClean }) == true {
             throw GateFSError.invalidArgument("rule has pending changes; accept or revert them first")
+        }
+        var releaseOutcome: LockReleaseOutcome?
+        if record.rule.policy == .block {
+            releaseOutcome = try releaseLocks(for: record)
         }
         var knownUnits = Set<String>()
         if let map = unitRecords[ruleID] { knownUnits.formUnion(map.keys) }
@@ -823,6 +1196,65 @@ public actor ProtectionActor {
             patrolTask?.cancel()
             patrolTask = nil
         }
+        return releaseOutcome
+    }
+
+    /// Persisted lock records for one rule.
+    public func locks(ruleID: UUID) async throws -> [LockRecord] {
+        try requireLoaded()
+        return try store.locks(ruleID: ruleID)
+    }
+
+    /// Removes only the bits GateFS added on this rule's objects. Called by remove() and on quit/uninstall.
+    public func releaseLocks(ruleID: UUID) async throws -> LockReleaseOutcome {
+        try requireLoaded()
+        guard let record = ruleRecords[ruleID] else {
+            throw GateFSError.invalidArgument("unknown rule")
+        }
+        return try releaseLocks(for: record)
+    }
+
+    private func releaseLocks(for record: RuleRecord) throws -> LockReleaseOutcome {
+        let plan = try lockPlan(for: record)
+        return try lockManager.release(plan) { entry, released in
+            guard released else { return }
+            try? self.store.saveLock(
+                LockRecord(
+                    ruleID: record.rule.id,
+                    path: entry.relativePath,
+                    identity: entry.identity.description,
+                    originalFlags: entry.originalFlags,
+                    appliedMask: entry.appliedMask,
+                    phase: "released"
+                )
+            )
+        }
+    }
+
+    /// Release for every block rule (quit / uninstall path). Rules stay registered.
+    public func releaseAllLocks() async throws -> [UUID: LockReleaseOutcome] {
+        try requireLoaded()
+        var outcomes: [UUID: LockReleaseOutcome] = [:]
+        let blockRecords = ruleRecords.values
+            .filter { $0.rule.policy == .block }
+            .sorted { $0.rule.createdAt < $1.rule.createdAt }
+        for record in blockRecords {
+            let outcome = try releaseLocks(for: record)
+            outcomes[record.rule.id] = outcome
+            if var stored = ruleRecords[record.rule.id] {
+                stored.health = .degraded
+                var reasons = LockManager.knownLimitations
+                for reason in stored.reasons
+                where !LockManager.knownLimitations.contains(reason) && !reason.hasPrefix(Self.lockLostPrefix) {
+                    Self.appendReason(reason, to: &reasons)
+                }
+                Self.appendReason(Self.blockRolledBackReason, to: &reasons)
+                stored.reasons = reasons
+                try store.saveRule(stored)
+                ruleRecords[record.rule.id] = stored
+            }
+        }
+        return outcomes
     }
 
     /// Advances a ManualClock; with any other clock throws GateFSError.unsupported("clock is not adjustable").

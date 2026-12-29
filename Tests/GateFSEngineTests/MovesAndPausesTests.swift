@@ -31,7 +31,12 @@ import GateFSStore
         throw GateFSError.ioFailure("rename failed: \(String(cString: strerror(errno)))")
     }
 
-    try await waitUntil { try await actor.pending().count == 2 }
+    // Wait for the review marker itself: the two changes are written as pending first and only then
+    // flagged, and markConflict suspends on the clock, so a bare count can be observed in between.
+    try await waitUntil {
+        let pending = try await actor.pending()
+        return pending.count == 2 && pending.allSatisfy { $0.state == .conflict }
+    }
     let pending = try await actor.pending()
     #expect(pending.allSatisfy { $0.state == .conflict })
     #expect(pending.allSatisfy { ($0.reason ?? "").contains("cross-unit move") })

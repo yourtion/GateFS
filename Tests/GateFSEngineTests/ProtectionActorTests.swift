@@ -224,28 +224,6 @@ func makeEngine(
     }
 }
 
-@Test func registerBlockPolicyThrowsUnsupported() async throws {
-    let dir = try TempDir()
-    defer { dir.remove() }
-    try dir.mkdir("cfg")
-    try dir.write("cfg/a.txt", "a")
-    let state = dir.path("state")
-
-    let engine = try await makeEngine(state: state)
-    do {
-        _ = try await engine.register(path: dir.path("cfg"), kind: .directory, policy: .block)
-        Issue.record("expected unsupported for block policy")
-    } catch let error as GateFSError {
-        guard case .unsupported(let message) = error else {
-            Issue.record("expected unsupported, got \(error)")
-            return
-        }
-        #expect(message == "block policy is not available yet")
-    } catch {
-        Issue.record("expected GateFSError, got \(error)")
-    }
-}
-
 @Test func reconcileDetectsModification() async throws {
     let dir = try TempDir()
     defer { dir.remove() }

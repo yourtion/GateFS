@@ -60,6 +60,12 @@ struct HistorySpec {
     let limit: Int
 }
 
+/// Parsed arguments for `locks`.
+struct LocksSpec {
+    let id: String
+    let json: Bool
+}
+
 /// Daemon-side implementation of every lab command. Each returns the text for client stdout.
 enum Commands {
     static func handle(_ request: LabRequest, engine: ProtectionActor) async throws -> String {
@@ -156,6 +162,35 @@ enum Commands {
                 return try encodeLine(list)
             }
             return list.map(eventLine).joined(separator: "\n")
+        case "locks":
+            let spec = try mapped { try parseLocks(request.arguments) }
+            guard let id = UUID(uuidString: spec.id) else {
+                throw GateFSError.invalidArgument("invalid rule id: \(spec.id)")
+            }
+            let records = try await engine.locks(ruleID: id)
+            if spec.json {
+                return try encodeLine(records)
+            }
+            return records.map(lockLine).joined(separator: "\n")
+        case "unlock":
+            let idText = try mapped { try parseSingleID(request.arguments, command: "unlock") }
+            guard let id = UUID(uuidString: idText) else {
+                throw GateFSError.invalidArgument("invalid rule id: \(idText)")
+            }
+            let outcome = try await engine.remove(ruleID: id)
+            let released = outcome?.released.count ?? 0
+            let skipped = outcome?.skipped.count ?? 0
+            return "released=\(released) skipped=\(skipped)"
+        case "release-all":
+            try mapped { try parseNoArguments(request.arguments, command: "release-all") }
+            let outcomes = try await engine.releaseAllLocks()
+            let lines = outcomes.keys
+                .sorted { $0.uuidString < $1.uuidString }
+                .compactMap { id -> String? in
+                    guard let outcome = outcomes[id] else { return nil }
+                    return "\(id.uuidString.lowercased())\treleased=\(outcome.released.count) skipped=\(outcome.skipped.count)"
+                }
+            return lines.joined(separator: "\n")
         case "fault":
             let action = try mapped { try parseFault(request.arguments) }
             switch action {
@@ -377,6 +412,14 @@ enum Commands {
         return HistorySpec(json: args.bool("--json"), limit: limit)
     }
 
+    static func parseLocks(_ raw: [String]) throws -> LocksSpec {
+        let args = try Arguments(raw, flagNames: ["--json"])
+        guard args.positional.count == 1, let id = args.positional.first else {
+            throw UsageError(message: "locks requires exactly one rule id")
+        }
+        return LocksSpec(id: id, json: args.bool("--json"))
+    }
+
     // MARK: - Decisions
 
     private static func applyDecision(_ spec: DecisionSpec, action: Decision, engine: ProtectionActor) async throws -> String {
@@ -511,6 +554,16 @@ enum Commands {
             event.unit ?? "",
             event.result,
             event.detail ?? "",
+        ].joined(separator: "\t")
+    }
+
+    private static func lockLine(_ record: LockRecord) -> String {
+        [
+            record.path,
+            record.phase,
+            record.identity,
+            String(record.originalFlags),
+            String(record.appliedMask),
         ].joined(separator: "\t")
     }
 

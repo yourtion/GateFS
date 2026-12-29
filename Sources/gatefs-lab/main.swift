@@ -18,6 +18,9 @@ usage: gatefs-lab <command> [options]
   revert <changeID> [--generation N] --session <token>
   history [--json] [--limit N] --session <token>
   events [--json] [--limit N] [--rule <ruleID>] --session <token>
+  locks <ruleID> [--json] --session <token>
+  unlock <ruleID> --session <token>
+  release-all --session <token>
   advance <seconds> --session <token>
   reconcile --session <token>
   wake --session <token>
@@ -124,6 +127,15 @@ private func run(_ arguments: [String]) throws -> Int32 {
     case "events":
         _ = try Commands.parseEvents(commandArguments)
         try Client.send(LabRequest(command: "events", arguments: commandArguments), session: session)
+    case "locks":
+        _ = try Commands.parseLocks(commandArguments)
+        try Client.send(LabRequest(command: "locks", arguments: commandArguments), session: session)
+    case "unlock":
+        _ = try Commands.parseSingleID(commandArguments, command: "unlock")
+        try Client.send(LabRequest(command: "unlock", arguments: commandArguments), session: session)
+    case "release-all":
+        try Commands.parseNoArguments(commandArguments, command: "release-all")
+        try Client.send(LabRequest(command: "release-all", arguments: commandArguments), session: session)
     case "fault":
         _ = try Commands.parseFault(commandArguments)
         try Client.send(LabRequest(command: "fault", arguments: commandArguments), session: session)
