@@ -160,3 +160,19 @@ import GateFSCore
     #expect(Redaction.redact(#"color = "red""#) == #"color = "red""#)
     #expect(Redaction.redact("title = \"key\"") == "title = \"key\"")
 }
+
+@Test func make_comparesRawLinesThenRedactsOutput() {
+    let old = "api_key = \"sk-legit-111\"\nname = \"x\"\n"
+    let new = "api_key = \"sk-attacker-222\"\nname = \"x\"\n"
+    let diff = TextDiff.make(old: old, new: new)
+    #expect(diff.removed == 1)
+    #expect(diff.added == 1)
+    let removed = diff.lines.first { $0.kind == .removed }
+    #expect(removed?.text == "api_key = \"••••••••\"")
+    #expect(removed?.oldLineNumber == 1)
+    let added = diff.lines.first { $0.kind == .added }
+    #expect(added?.text == "api_key = \"••••••••\"")
+    #expect(added?.newLineNumber == 1)
+    let context = diff.lines.first { $0.kind == .context }
+    #expect(context?.text == "name = \"x\"")
+}

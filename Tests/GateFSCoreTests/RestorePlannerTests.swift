@@ -197,3 +197,14 @@ private func digest(_ content: String) -> String {
     #expect(plan.baselineDigest == baseline.digest)
     #expect(plan.candidateDigest == candidate.digest)
 }
+
+@Test func restoreStepsCarryBaselineMode() {
+    let baseline = Manifest(entries: [ManifestEntry(relativePath: "a.txt", kind: .file, executable: false, size: 1, digest: "b", mode: 0o600)])
+    let modified = Manifest(entries: [ManifestEntry(relativePath: "a.txt", kind: .file, executable: false, size: 1, digest: "c")])
+    let plan = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: modified)
+    #expect(plan.steps.map(\.action) == [.restoreModified])
+    #expect(plan.steps.first?.mode == 0o600)
+    let recreated = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: Manifest(entries: []))
+    #expect(recreated.steps.map(\.action) == [.recreateMissing])
+    #expect(recreated.steps.first?.mode == 0o600)
+}

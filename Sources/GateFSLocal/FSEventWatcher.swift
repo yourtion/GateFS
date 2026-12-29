@@ -119,17 +119,18 @@ public final class FSEventWatcher: Sendable {
     }
 
     public func cancel() {
-        let resources = state.withLock { current -> (UInt, UInt)? in
+        let resources = state.withLock { current -> (UInt, UInt, DispatchQueue?)? in
             guard let streamBits = current.streamBits, let contextBits = current.contextBits else {
                 return nil
             }
             current.streamBits = nil
             current.box = nil
             current.contextBits = nil
+            let queue = current.queue
             current.queue = nil
-            return (streamBits, contextBits)
+            return (streamBits, contextBits, queue)
         }
-        guard let (streamBits, contextBits) = resources,
+        guard let (streamBits, contextBits, queue) = resources,
               let stream = OpaquePointer(bitPattern: streamBits),
               let contextPointer = UnsafeMutableRawPointer(bitPattern: contextBits)
         else { return }
@@ -137,9 +138,18 @@ public final class FSEventWatcher: Sendable {
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
-        // takeRetainedValue consumes the retain made by `Unmanaged.passRetained` during `watch`.
+        // takeRetainedValue consumes the retain made by `Unmanaged.passRetained` during `watch`. A
+        // callback that is running or already queued on the stream's queue still holds an unretained
+        // reference to the box, so finish the stream and drop the box on that queue, after them.
         let box = Unmanaged<Box>.fromOpaque(contextPointer).takeRetainedValue()
-        box.continuation.finish()
+        if let queue {
+            queue.async {
+                box.continuation.finish()
+                _ = box
+            }
+        } else {
+            box.continuation.finish()
+        }
     }
 
     deinit {

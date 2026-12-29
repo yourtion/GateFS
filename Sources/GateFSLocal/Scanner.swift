@@ -112,7 +112,8 @@ public struct Scanner: Sendable {
             kind: .file,
             executable: content.attributes.executable,
             size: Int(content.attributes.size),
-            digest: Digesting.sha256Hex(content.data)
+            digest: Digesting.sha256Hex(content.data),
+            mode: content.attributes.mode & 0o777
         )
         return CapturedUnit(
             manifest: Manifest(entries: [entry]),
@@ -148,7 +149,8 @@ public struct Scanner: Sendable {
                         kind: .file,
                         executable: content.attributes.executable,
                         size: Int(content.attributes.size),
-                        digest: Digesting.sha256Hex(content.data)
+                        digest: Digesting.sha256Hex(content.data),
+                        mode: content.attributes.mode & 0o777
                     )
                 )
                 if contents != nil {

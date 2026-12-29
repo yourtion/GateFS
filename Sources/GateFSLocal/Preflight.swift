@@ -26,7 +26,7 @@ public enum Preflight {
     ///    kind .file needs a regular file with linkCount == 1 (else .unsupported("file has multiple hard links"));
     ///    kind .skillsRoot and .directory need a directory; anything else → .unsupported("not a <expected>: <path>").
     /// 4. canonicalPath = realpath; if it differs from the normalized input string (standardizing ".."/".") → .unsupported("path resolves elsewhere: <canonical>").
-    /// 5. If canonicalPath == stateDirectory or has it as a prefix (component-wise) or stateDirectory has canonicalPath as prefix → .unsupported("overlaps the GateFS state directory").
+    /// 5. If canonicalPath == stateDirectory or has it as a prefix (component-wise) or stateDirectory has canonicalPath as prefix → .unsupported("overlaps the GateFS state directory") (the state directory is realpath'd when it exists).
     public static func inspect(
         path: String,
         kind: TargetKind,
@@ -61,7 +61,8 @@ public enum Preflight {
             throw GateFSError.unsupported("path resolves elsewhere: \(canonical)")
         }
 
-        let statePath = normalize((stateDirectory as NSString).expandingTildeInPath)
+        let normalizedState = normalize((stateDirectory as NSString).expandingTildeInPath)
+        let statePath = PathInspector.realPath(normalizedState) ?? normalizedState
         if overlaps(canonical, statePath) {
             throw GateFSError.unsupported("overlaps the GateFS state directory")
         }

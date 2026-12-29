@@ -203,3 +203,20 @@ private func makeStateDir() throws -> TempDir {
     let attributes = try PathInspector.attributes(atPath: dir.path)
     #expect(result.identity == attributes.identity)
 }
+
+@Test func stateDirectoryWithSymlinkedAncestorStillOverlaps() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.write("x", "x")
+    // /var is a symlink to /private/var on macOS; hand Preflight the unresolved spelling.
+    let unresolved = dir.path.replacingOccurrences(of: "/private/var/", with: "/var/")
+    #expect(unresolved != dir.path)
+    let error = thrownGateFSError {
+        _ = try Preflight.inspect(path: dir.path("x"), kind: .file, stateDirectory: unresolved)
+    }
+    guard let error, case .unsupported(let message) = error else {
+        Issue.record("expected unsupported, got \(String(describing: error))")
+        return
+    }
+    #expect(message.contains("state directory"))
+}

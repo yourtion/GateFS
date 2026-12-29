@@ -5,7 +5,7 @@ import CryptoKit
 public enum EntryKind: String, Codable, Sendable, Hashable { case file, directory }
 
 /// One file or directory inside a protected unit, identified relative to the unit root.
-public struct ManifestEntry: Codable, Sendable, Hashable {
+public struct ManifestEntry: Codable, Sendable {
     /// Relative to the unit root, "/" separated, no leading or trailing slash.
     public let relativePath: String
     public let kind: EntryKind
@@ -15,19 +15,40 @@ public struct ManifestEntry: Codable, Sendable, Hashable {
     public let size: Int
     /// Lowercase hex SHA-256 of the file bytes; empty for directories.
     public let digest: String
+    /// Permission bits (st_mode & 0o777) recorded at scan time; nil for entries written before this
+    /// field existed and for directories. Metadata for restore only: not part of the digest and not
+    /// part of equality, so a mode-only change never opens a change.
+    public let mode: UInt16?
 
     public init(
         relativePath: String,
         kind: EntryKind,
         executable: Bool = false,
         size: Int = 0,
-        digest: String = ""
+        digest: String = "",
+        mode: UInt16? = nil
     ) {
         self.relativePath = relativePath
         self.kind = kind
         self.executable = executable
         self.size = size
         self.digest = digest
+        self.mode = mode
+    }
+}
+
+extension ManifestEntry: Equatable, Hashable {
+    public static func == (lhs: ManifestEntry, rhs: ManifestEntry) -> Bool {
+        lhs.relativePath == rhs.relativePath && lhs.kind == rhs.kind
+            && lhs.executable == rhs.executable && lhs.size == rhs.size && lhs.digest == rhs.digest
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(relativePath)
+        hasher.combine(kind)
+        hasher.combine(executable)
+        hasher.combine(size)
+        hasher.combine(digest)
     }
 }
 

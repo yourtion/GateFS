@@ -25,6 +25,8 @@ public struct RestoreStep: Codable, Sendable, Hashable {
     public let targetDigest: String
     /// Executable bit the file must end with. False for directories.
     public let executable: Bool
+    /// Permission bits (0o777) the file must end with; nil when the step writes no file or the baseline predates mode recording.
+    public let mode: UInt16?
 
     public init(
         action: RestoreAction,
@@ -32,7 +34,8 @@ public struct RestoreStep: Codable, Sendable, Hashable {
         isDirectory: Bool,
         expectedCurrentDigest: String,
         targetDigest: String,
-        executable: Bool
+        executable: Bool,
+        mode: UInt16? = nil
     ) {
         self.action = action
         self.relativePath = relativePath
@@ -40,6 +43,7 @@ public struct RestoreStep: Codable, Sendable, Hashable {
         self.expectedCurrentDigest = expectedCurrentDigest
         self.targetDigest = targetDigest
         self.executable = executable
+        self.mode = mode
     }
 }
 
@@ -132,7 +136,8 @@ public enum RestorePlanner {
                             isDirectory: false,
                             expectedCurrentDigest: "",
                             targetDigest: baselineEntry?.digest ?? "",
-                            executable: baselineEntry?.executable ?? false
+                            executable: baselineEntry?.executable ?? false,
+                            mode: baselineEntry?.mode
                         )
                     )
                 }
@@ -149,7 +154,8 @@ public enum RestorePlanner {
                             isDirectory: false,
                             expectedCurrentDigest: baselineEntry.digest,
                             targetDigest: "",
-                            executable: baselineEntry.executable
+                            executable: baselineEntry.executable,
+                            mode: baselineEntry.mode
                         )
                     )
                 } else {
@@ -160,7 +166,8 @@ public enum RestorePlanner {
                             isDirectory: false,
                             expectedCurrentDigest: candidateEntry.digest,
                             targetDigest: baselineEntry.digest,
-                            executable: baselineEntry.executable
+                            executable: baselineEntry.executable,
+                            mode: baselineEntry.mode
                         )
                     )
                 }

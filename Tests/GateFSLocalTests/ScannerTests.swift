@@ -162,3 +162,15 @@ import GateFSContracts
     }
     #expect(message.contains("symbolic link"))
 }
+
+@Test func scanRecordsFileModeBits() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.write("a.txt", "A", mode: 0o600)
+    try dir.write("b.sh", "#!/bin/sh\n", mode: 0o755)
+    let manifest = try Scanner().scanDirectory(root: dir.path)
+    #expect(manifest.entry(at: "a.txt")?.mode == 0o600)
+    #expect(manifest.entry(at: "b.sh")?.mode == 0o755)
+    let single = try Scanner().scanFile(dir.path("a.txt"))
+    #expect(single.entry(at: "a.txt")?.mode == 0o600)
+}

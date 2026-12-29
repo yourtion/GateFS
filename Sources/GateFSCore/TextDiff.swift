@@ -39,6 +39,7 @@ public struct TextDiff: Codable, Sendable, Hashable {
     /// Line diff by longest common subsequence. Inputs are split on "\n" keeping line content without the terminator;
     /// a trailing newline simply means no extra empty last line. Beyond 2000 lines on either side the diff degrades to
     /// "everything removed, everything added" so the UI never blocks on a huge file.
+    /// Comparisons use raw lines; every emitted line passes through `Redaction.redact`.
     public static func make(old: String, new: String) -> TextDiff {
         let oldLines = splitLines(old)
         let newLines = splitLines(new)
@@ -50,12 +51,12 @@ public struct TextDiff: Codable, Sendable, Hashable {
             lines.reserveCapacity(oldCount + newCount)
             for (index, text) in oldLines.enumerated() {
                 lines.append(
-                    TextDiffLine(kind: .removed, text: text, oldLineNumber: index + 1, newLineNumber: nil)
+                    TextDiffLine(kind: .removed, text: Redaction.redact(text), oldLineNumber: index + 1, newLineNumber: nil)
                 )
             }
             for (index, text) in newLines.enumerated() {
                 lines.append(
-                    TextDiffLine(kind: .added, text: text, oldLineNumber: nil, newLineNumber: index + 1)
+                    TextDiffLine(kind: .added, text: Redaction.redact(text), oldLineNumber: nil, newLineNumber: index + 1)
                 )
             }
             return TextDiff(lines: lines)
@@ -81,32 +82,32 @@ public struct TextDiff: Codable, Sendable, Hashable {
         while i < oldCount && j < newCount {
             if oldLines[i] == newLines[j] {
                 lines.append(
-                    TextDiffLine(kind: .context, text: oldLines[i], oldLineNumber: i + 1, newLineNumber: j + 1)
+                    TextDiffLine(kind: .context, text: Redaction.redact(oldLines[i]), oldLineNumber: i + 1, newLineNumber: j + 1)
                 )
                 i += 1
                 j += 1
             } else if dp[i + 1][j] >= dp[i][j + 1] {
                 // Ties prefer removal first so a changed line reads as removed then added.
                 lines.append(
-                    TextDiffLine(kind: .removed, text: oldLines[i], oldLineNumber: i + 1, newLineNumber: nil)
+                    TextDiffLine(kind: .removed, text: Redaction.redact(oldLines[i]), oldLineNumber: i + 1, newLineNumber: nil)
                 )
                 i += 1
             } else {
                 lines.append(
-                    TextDiffLine(kind: .added, text: newLines[j], oldLineNumber: nil, newLineNumber: j + 1)
+                    TextDiffLine(kind: .added, text: Redaction.redact(newLines[j]), oldLineNumber: nil, newLineNumber: j + 1)
                 )
                 j += 1
             }
         }
         while i < oldCount {
             lines.append(
-                TextDiffLine(kind: .removed, text: oldLines[i], oldLineNumber: i + 1, newLineNumber: nil)
+                TextDiffLine(kind: .removed, text: Redaction.redact(oldLines[i]), oldLineNumber: i + 1, newLineNumber: nil)
             )
             i += 1
         }
         while j < newCount {
             lines.append(
-                TextDiffLine(kind: .added, text: newLines[j], oldLineNumber: nil, newLineNumber: j + 1)
+                TextDiffLine(kind: .added, text: Redaction.redact(newLines[j]), oldLineNumber: nil, newLineNumber: j + 1)
             )
             j += 1
         }

@@ -48,3 +48,22 @@ private func sha256Hex(_ data: Data) -> String {
     #expect(empty.digest == sha256Hex(Data()))
     #expect(Manifest(entries: []).digest == empty.digest)
 }
+
+@Test func mode_isMetadataExcludedFromDigestAndEquality() {
+    let plain = ManifestEntry(relativePath: "a", kind: .file, executable: false, size: 1, digest: "d")
+    let restricted = ManifestEntry(relativePath: "a", kind: .file, executable: false, size: 1, digest: "d", mode: 0o600)
+    #expect(plain.mode == nil)
+    #expect(restricted.mode == 0o600)
+    #expect(plain == restricted)
+    #expect(Manifest(entries: [plain]).digest == Manifest(entries: [restricted]).digest)
+}
+
+@Test func mode_decodesNilForLegacyJSON_andRoundTrips() throws {
+    let restricted = ManifestEntry(relativePath: "a", kind: .file, executable: false, size: 1, digest: "d", mode: 0o600)
+    let legacy = Data(#"[{"relativePath":"a","kind":"file","executable":false,"size":1,"digest":"d"}]"#.utf8)
+    let decoded = try JSONDecoder().decode([ManifestEntry].self, from: legacy)
+    #expect(decoded.first?.mode == nil)
+    let encoded = try JSONEncoder().encode([restricted])
+    #expect(String(decoding: encoded, as: UTF8.self).contains(#""mode":384"#))
+    #expect(try JSONDecoder().decode([ManifestEntry].self, from: encoded).first?.mode == 0o600)
+}
