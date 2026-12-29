@@ -17,7 +17,8 @@ usage: gatefs-lab <command> [options]
 """
 
 private func run(_ arguments: [String]) throws -> Int32 {
-    // Extract --session wherever it appears so it can precede or follow the subcommand.    var rest: [String] = []
+    // Extract --session wherever it appears so it can precede or follow the subcommand.
+    var rest: [String] = []
     var session: String?
     var index = 1
     while index < arguments.count {
