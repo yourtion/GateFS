@@ -6,23 +6,42 @@ import GateFSLocal
 
 /// The single writer. Serializes every command through actor isolation and keeps the in-memory trackers in step with the store.
 public actor ProtectionActor {
-    private var ruleRecords: [UUID: RuleRecord] = [:]
-    private var unitRecords: [UUID: [String: UnitRecord]] = [:]
-    private var trackers: [UUID: [String: UnitChangeTracker]] = [:]
-    private var loaded = false
-    private let store: StateStore
-    private let scanner: GateFSLocal.Scanner
-    private let clock: any EngineClock
+    // Internal rather than private: the event/deadline hooks live in ProtectionActor+Events.swift.
+    var ruleRecords: [UUID: RuleRecord] = [:]
+    var unitRecords: [UUID: [String: UnitRecord]] = [:]
+    var trackers: [UUID: [String: UnitChangeTracker]] = [:]
+    var loaded = false
+    let store: StateStore
+    let scanner: GateFSLocal.Scanner
+    let clock: any EngineClock
     private let stateDirectory: String
     private let lock: StateDirectoryLock
+
+    var watcher: FSEventWatcher?
+    var eventTask: Task<Void, Never>?
+    var debounceTasks: [UUID: Task<Void, Never>] = [:]
+    var deadlineTasks: [UUID: [String: Task<Void, Never>]] = [:]
+    var patrolTask: Task<Void, Never>?
+    let executor: RestoreExecutor
+    let quietPeriod: Duration
+    let patrolInterval: Duration
 
     private static let activeStates: [ChangeState] = [.pending, .checking, .applying, .conflict]
 
     /// Opens (locking) the state directory and creates the store. Does not load state; call `load()` or use `open(...)`.
-    public init(stateDirectory: String, scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(), clock: any EngineClock) throws {
+    public init(
+        stateDirectory: String,
+        scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
+        clock: any EngineClock,
+        quietPeriod: Duration = .milliseconds(300),
+        patrolInterval: Duration = .seconds(60)
+    ) throws {
         self.stateDirectory = stateDirectory
         self.scanner = scanner
         self.clock = clock
+        self.executor = RestoreExecutor()
+        self.quietPeriod = quietPeriod
+        self.patrolInterval = patrolInterval
         let directoryLock = try StateDirectoryLock(path: stateDirectory)
         self.lock = directoryLock
         self.store = try StateStore(directory: URL(fileURLWithPath: stateDirectory))
@@ -32,9 +51,17 @@ public actor ProtectionActor {
     public static func open(
         stateDirectory: String,
         scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
-        clock: any EngineClock
+        clock: any EngineClock,
+        quietPeriod: Duration = .milliseconds(300),
+        patrolInterval: Duration = .seconds(60)
     ) async throws -> ProtectionActor {
-        let actor = try ProtectionActor(stateDirectory: stateDirectory, scanner: scanner, clock: clock)
+        let actor = try ProtectionActor(
+            stateDirectory: stateDirectory,
+            scanner: scanner,
+            clock: clock,
+            quietPeriod: quietPeriod,
+            patrolInterval: patrolInterval
+        )
         try await actor.load()
         return actor
     }
@@ -99,6 +126,18 @@ public actor ProtectionActor {
             }
         }
         loaded = true
+        // Rebuild timers for pending changes whose deadline is still in the future; expired ones are left alone.
+        let now = await clock.now()
+        for (ruleID, trackerMap) in trackers {
+            for (unit, tracker) in trackerMap {
+                guard !tracker.isClean,
+                      let changeID = tracker.changeID,
+                      let deadline = tracker.deadline,
+                      deadline > now
+                else { continue }
+                scheduleDeadline(ruleID: ruleID, unit: unit, changeID: changeID, deadline: deadline)
+            }
+        }
     }
 
     /// Adds a rule (PRD 2.2: preflight → show → confirm → baseline → re-verify). The caller has already confirmed the path.
@@ -211,6 +250,7 @@ public actor ProtectionActor {
         )
         unitRecords[rule.id] = unitMap
         trackers[rule.id] = trackerMap
+        await refreshWatcherIfNeeded()
         return status(for: rule.id)
     }
 
@@ -335,6 +375,7 @@ public actor ProtectionActor {
                 if let newUnitRecord {
                     unitRecords[id, default: [:]][rel] = newUnitRecord
                 }
+                scheduleDeadline(ruleID: id, unit: rel, changeID: changeID, deadline: tracker.deadline)
             case .merged(let changeID, _):
                 guard var changeRecord = try store.change(id: changeID) else {
                     throw GateFSError.storageFailure("active change record missing")
@@ -372,6 +413,7 @@ public actor ProtectionActor {
                         )
                     )
                 }
+                cancelDeadline(ruleID: id, unit: rel)
             case .clean, .accepted:
                 break
             }
@@ -450,6 +492,13 @@ public actor ProtectionActor {
         if trackers[ruleID]?.values.contains(where: { !$0.isClean }) == true {
             throw GateFSError.invalidArgument("rule has pending changes; accept or revert them first")
         }
+        var knownUnits = Set<String>()
+        if let map = unitRecords[ruleID] { knownUnits.formUnion(map.keys) }
+        if let map = trackers[ruleID] { knownUnits.formUnion(map.keys) }
+        for unit in knownUnits {
+            cancelDeadline(ruleID: ruleID, unit: unit)
+        }
+        cancelDebounce(ruleID: ruleID)
         try store.withTransaction {
             try store.deleteRule(id: ruleID)
         }
@@ -469,7 +518,7 @@ public actor ProtectionActor {
 
     // MARK: - Private
 
-    private func requireLoaded() throws {
+    func requireLoaded() throws {
         guard loaded else {
             throw GateFSError.serviceUnavailable("engine not loaded")
         }
@@ -486,14 +535,14 @@ public actor ProtectionActor {
         rel.isEmpty ? rule.path : rule.path + "/" + rel
     }
 
-    private func isFileUnit(rule: Rule, rel: String) -> Bool {
+    func isFileUnit(rule: Rule, rel: String) -> Bool {
         if rule.kind == .file { return true }
         // A loose child file under a skills root is a file unit of its own (PRD 2.1).
         let root = unitRoot(rule: rule, rel: rel)
         return (try? PathInspector.attributes(atPath: root))?.type == .file
     }
 
-    private func capture(rule: Rule, unit rel: String) throws -> CapturedUnit {
+    func capture(rule: Rule, unit rel: String) throws -> CapturedUnit {
         let root = unitRoot(rule: rule, rel: rel)
         if isFileUnit(rule: rule, rel: rel) {
             return try scanner.captureFile(root)
@@ -501,7 +550,7 @@ public actor ProtectionActor {
         return try scanner.captureDirectory(root: root)
     }
 
-    private func scanOnly(rule: Rule, unit rel: String) throws -> Manifest {
+    func scanOnly(rule: Rule, unit rel: String) throws -> Manifest {
         let root = unitRoot(rule: rule, rel: rel)
         if isFileUnit(rule: rule, rel: rel) {
             return try scanner.scanFile(root)
@@ -509,7 +558,7 @@ public actor ProtectionActor {
         return try scanner.scanDirectory(root: root)
     }
 
-    private func unitExists(rule: Rule, unit rel: String) -> Bool {
+    func unitExists(rule: Rule, unit rel: String) -> Bool {
         (try? PathInspector.attributes(atPath: unitRoot(rule: rule, rel: rel))) != nil
     }
 
@@ -541,7 +590,7 @@ public actor ProtectionActor {
         )
     }
 
-    private func summary(
+    func summary(
         for changeRecord: ChangeRecord,
         rule: Rule
     ) throws -> (summary: ChangeSummary, diff: ManifestDiff) {
@@ -569,7 +618,7 @@ public actor ProtectionActor {
         return (summary, diff)
     }
 
-    private static func message(of error: GateFSError) -> String {
+    static func message(of error: GateFSError) -> String {
         switch error {
         case .invalidArgument(let message),
              .unsupported(let message),
@@ -586,7 +635,7 @@ public actor ProtectionActor {
     }
 
     /// nil from the store means the digest was never stored (an empty manifest); any storage error propagates.
-    private func storedManifest(_ digest: String) throws -> Manifest {
+    func storedManifest(_ digest: String) throws -> Manifest {
         try store.manifest(digest: digest) ?? .empty
     }
 
