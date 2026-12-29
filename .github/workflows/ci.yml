@@ -27,7 +27,25 @@ jobs:
           - runner: xcode-27
             os: "macOS 27"
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout inits with the SHA-1 object format and cannot fetch this repository, which
+      # uses SHA-256 object ids (actions/checkout#1843 is still open). Fetch the commit by id instead.
+      # The repository is public, so no token is needed; a private one would require an
+      # Authorization header on the fetch.
+      - name: Check out (SHA-256 repository)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          rm -rf ./* ./.[!.]* 2>/dev/null || true
+          git init --object-format=sha256 -q
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            ref="refs/pull/${{ github.event.pull_request.number }}/merge"
+          else
+            ref="${{ github.sha }}"
+          fi
+          git fetch -q --depth 1 origin "$ref"
+          git checkout -q --force FETCH_HEAD
+          git log --oneline -1
 
       # Runners ship several Xcodes side by side; pick the newest release build.
       # Directory names only: symlinks like Xcode.app would duplicate an entry.
