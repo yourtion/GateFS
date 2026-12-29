@@ -1,93 +1,104 @@
 # GateFS
 
-GateFS lets the user choose which global agent Skills and configuration files are protected, shows what changed, and can keep or restore the original — with an optional auto-revert window.
+**A macOS menu bar guard for your AI agents' global Skills and config files.**
+
+AI coding tools increasingly install Skills, edit settings and register hooks on their own. GateFS lets you pick which of those files and directories are protected, shows you exactly what changed, and lets you keep the change or restore the original — optionally rolling it back automatically after a deadline.
+
+[![CI](https://github.com/yourtion/GateFS/actions/workflows/ci.yml/badge.svg)](https://github.com/yourtion/GateFS/actions/workflows/ci.yml)
+
+## Why
+
+GateFS is built around three everyday situations:
+
+1. **An unfamiliar Skill appears** in your global skills directory after installing a tool. You want to see everything it brought in, and remove it in one step rather than file by file.
+2. **An agent edits your config.** You want a precise diff, then a choice: keep the edit or restore the original.
+3. **Some configs launch commands** (hooks, MCP servers). You don't want them to take effect before you decide — a failed save in the tool is preferable.
+
+GateFS only protects paths you add explicitly. It targets unexpected writes from well-behaved tools (bulk installs, scripted overwrites, atomic saves). It is **not** a defense against a same-user process that deliberately tears down protection, an administrator, or an attacker who already controls the system.
 
 ## Policies
 
-- **block** — changes to protected targets fail in the tool that writes them.
-- **auto-revert** — the write succeeds, then GateFS restores the baseline after a deadline unless the user accepts the change.
-- **manual** — the write succeeds and stays until the user accepts or restores it; there is no countdown.
-- **monitor** — the write succeeds; GateFS only records what changed, with no restore action.
+Each protected path gets one of four policies:
+
+| Policy | The writing tool sees | What GateFS does | Your options |
+|---|---|---|---|
+| **block** | The write fails | Locks the target with `UF_IMMUTABLE` | Unlock in the UI, then re-enable |
+| **auto-revert** | The write succeeds | Keeps the baseline and restores it at the deadline (default 30 s) | Keep, restore now, or let it expire |
+| **manual** | The write succeeds | Keeps the baseline, no countdown | Keep or restore |
+| **monitor** | The write succeeds | Records what changed | View history only |
+
+> **Restoring is not the same as blocking.** Even a quick restore cannot undo a config that was already loaded, a process that was already started or a command that already ran. For Skills, hooks and MCP launch entries that must never take effect, even once, use **block**.
+
+Typical choices:
+
+| Path | Suggested policy |
+|---|---|
+| `~/.agents/skills/`, `~/.claude/skills/` | auto-revert (30 s) or manual — each top-level subdirectory is one Skill |
+| `~/.claude/settings.json` | block if it contains risky hooks (other preference saves will fail too) |
+| `$CODEX_HOME/config.toml` | manual; block if it has risky launch entries |
+| `$CODEX_HOME/hooks.json` and the scripts it references | block — add each separately |
+| Anything you just want to watch | monitor |
+
+Avoid protecting a tool's entire home directory; it usually mixes in tokens, caches and session databases.
 
 ## Requirements
 
-- macOS 26 or later
-- Xcode 26 or later (Swift tools 6.2+, Swift 6 language mode)
+- macOS 26 or later (Apple silicon; macOS 26.0 itself and Intel Macs are not yet verified — see [Testing.md §4](Docs/Testing.md))
+- Xcode 26 or later (Swift tools 6.2+, Swift 6 language mode) to build from source
 
-macOS 26.0 (the minimum deployment target) and Intel Macs are not verified — see [Docs/Testing.md](Docs/Testing.md) section 4.
-
-## Build and test
+## Quick start
 
 ```sh
-swift build
-swift test                    # 242 tests, Swift Testing
-bash Scripts/e2e/run-all.sh   # 16 end-to-end scripts: real FSEvents + manual clock
-```
-
-The end-to-end scripts drive the engine through the `gatefs-lab` development CLI in temporary directories and never touch a production state directory. Layer-by-layer coverage, the T01–T16 and U1–U4 mapping, and the OS version matrix are in [Docs/Testing.md](Docs/Testing.md).
-
-## Package and run
-
-```sh
+git clone https://github.com/yourtion/GateFS.git
+cd GateFS
 ./Scripts/package_app.sh
 open GateFS.app
 ```
 
-`package_app.sh` does a release build, assembles `GateFS.app`, embeds the read-only `gatefs` CLI at `GateFS.app/Contents/MacOS/gatefs`, signs the CLI before the app (the app trusts the CLI's cdhash), and runs a smoke test: snapshot rendering, a headless service, and a query through the embedded CLI.
+`package_app.sh` does a release build, assembles `GateFS.app`, embeds the read-only `gatefs` CLI, signs it, and runs a smoke test (snapshot rendering, a headless service and a query through the embedded CLI).
 
-Signing tiers, chosen automatically:
+Signing is chosen automatically:
 
-- **Developer ID Application certificate** in the keychain — hardened-runtime signature with timestamp and entitlements. Use `SIGN_ID="Developer ID Application: …" ./Scripts/package_app.sh` to force a specific identity. Gatekeeper still requires notarization before sharing.
-- **No certificate** — ad-hoc signature. Runs on this Mac only; other Macs will report that the app is damaged.
+- **Developer ID Application certificate in the keychain** — hardened-runtime signature with timestamp and entitlements. Force a specific identity with `SIGN_ID="Developer ID Application: …" ./Scripts/package_app.sh`. Notarize before sharing.
+- **No certificate** — ad-hoc signature. Runs on this Mac only; other Macs will report the app as damaged.
 
-The menu bar app has a **Protected** tab (rules, policies, add-rule wizard), a **Changes** tab (pending changes, diffs, keep / restore), and a **Settings** window. The embedded CLI is at `GateFS.app/Contents/MacOS/gatefs`.
+## Using the app
+
+GateFS lives in the menu bar:
+
+- **Protected** — your rules, their policies, countdowns and health; add rules with a wizard that shows the resolved absolute path before you confirm.
+- **Changes** — pending changes grouped by Skill or file, with diffs and **Keep** / **Restore** actions.
+- **Settings** — open at login, the state directory, the version, and releasing the locks GateFS applied.
+
+Closing the window keeps protection running. Quitting pauses watching and auto-revert (GateFS asks first if changes are pending or block rules are active); `UF_IMMUTABLE` locks applied by **block** stay in place.
 
 ## Read-only CLI
 
-The embedded CLI talks to the running app over a Unix socket. It is read-only: keep, restore, unlock and rule changes require the UI.
+The app embeds a query-only CLI at `GateFS.app/Contents/MacOS/gatefs`. It talks to the running app over a Unix socket; keep, restore, unlock and rule changes are UI-only by design.
 
 ```sh
-GateFS.app/Contents/MacOS/gatefs --version
-GateFS.app/Contents/MacOS/gatefs --state-dir <dir> status --json
-GateFS.app/Contents/MacOS/gatefs --state-dir <dir> changes --json
-GateFS.app/Contents/MacOS/gatefs --state-dir <dir> diff <changeID> --json
-GateFS.app/Contents/MacOS/gatefs --state-dir <dir> text-diff <changeID> --json
+gatefs=GateFS.app/Contents/MacOS/gatefs
+
+$gatefs --version
+$gatefs --state-dir <dir> status --json
+$gatefs --state-dir <dir> changes --json
+$gatefs --state-dir <dir> diff <changeID> --json
+$gatefs --state-dir <dir> text-diff <changeID> --json
 ```
 
-`--help` prints usage. Each query command accepts `--json`; without it, output is one plain-text line per record or file. With `--json`, stdout contains only JSON and diagnostics go to stderr. There are no write commands — `accept`, `revert`, `add`, `remove` and `unlock` exit 2 with `unknown command`. The CLI works only while the app (or `GateFSApp --headless`) is running; otherwise it exits 3.
+- Without `--json`, output is one plain-text line per record. With `--json`, stdout is pure JSON and diagnostics go to stderr.
+- Write commands (`accept`, `revert`, `add`, `remove`, `unlock`) do not exist and exit 2.
+- The app (or `GateFSApp --headless`) must be running; otherwise the CLI exits 3.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Success (an empty result is still 0) |
+| 0 | Success (including an empty result) |
 | 2 | Invalid arguments or unknown command |
 | 3 | Service unavailable (app not running) |
-| 4 | Unauthorized (peer identity / CLI signature not trusted) |
+| 4 | Unauthorized (peer identity or CLI signature not trusted) |
 | 5 | Revision conflict |
 | 6 | IO or storage failure |
 | 7 | Wait timeout |
-
-## Lab CLI (development only)
-
-`gatefs-lab` drives an isolated temporary root and state directory; it is never shipped in the release bundle (`package_app.sh` fails if any `*lab*` file ends up in `GateFS.app`).
-
-```sh
-swift build
-session="$(.build/debug/gatefs-lab start --clock manual)"
-lab() { .build/debug/gatefs-lab --session "$session" "$@"; }
-root="$(lab root)"
-mkdir -p "$root/skills"
-lab add skills --kind skills --mode auto-revert --delay 30
-lab wait --state ready --timeout 10
-mkdir -p "$root/skills/demo"
-printf 'draft\n' > "$root/skills/demo/SKILL.md"
-lab wait --unit demo --state pending --added 1 --timeout 10
-lab advance 29
-lab advance 1
-lab wait --unit demo --state reverted --timeout 10
-lab stop
-```
-
-`start` prints the session token; every subcommand except `start`, `list` and `--help` requires `--session <token>`. Available subcommands include `add`, `wait`, `changes`, `diff`, `accept`, `revert`, `advance`, `restart`, `status`, `events`, `history`, `locks`, `unlock`, `reconcile`, `wake`, `repair`, `recheck`, and `fault` (`fault fail-next-revert <msg>`, `fault crash-after-step <N>`, `fault clear`, `fault show`). See section 7.2 of [Docs/PRD-v0.3.md](Docs/PRD-v0.3.md) for the design.
 
 ## Uninstall
 
@@ -95,23 +106,79 @@ lab stop
 bash Scripts/uninstall.sh [--remove-app]
 ```
 
-Stops a running GateFS, releases only the `UF_IMMUTABLE` locks GateFS itself applied (identity-checked; flags you set yourself are left alone), unregisters the login item, and removes the state directory only after every lock was released. With residual locks it exits 6 and deletes nothing, leaving the lock records in the database for item-by-item repair. `GATEFS_APP` and `GATEFS_STATE_DIR` override the defaults (`./GateFS.app` and `~/Library/Application Support/GateFS`). It never runs `chflags -R nouchg`.
+The script stops GateFS, releases only the `UF_IMMUTABLE` locks GateFS itself applied (identity-checked — flags you set yourself are untouched), unregisters the login item, and removes the state directory **only after every lock is released**. If any lock remains, it exits 6 and deletes nothing, so you can repair item by item. It never runs `chflags -R nouchg`.
 
-## Documentation
+Override the defaults with `GATEFS_APP` (default `./GateFS.app`) and `GATEFS_STATE_DIR` (default `~/Library/Application Support/GateFS`).
 
-- [Docs/PRD-v0.3.md](Docs/PRD-v0.3.md) — product requirements, architecture and delivery plan.
-- [Docs/Testing.md](Docs/Testing.md) — test layers, T01–T16 and U1–U4 coverage, OS version matrix, known limitations (in Chinese).
-- `Docs/probes/` — three machine probe reports on macOS 27.3.1:
-  - [lock-probe-macos-27.3.md](Docs/probes/lock-probe-macos-27.3.md) — `UF_IMMUTABLE` protection boundaries.
-  - [xpc-probe-macos-27.3.md](Docs/probes/xpc-probe-macos-27.3.md) — XPC feasibility with anonymous endpoints.
-  - [peerid-probe-macos-27.3.md](Docs/probes/peerid-probe-macos-27.3.md) — peer identity and signature verification.
+## Development
+
+### Build and test
+
+```sh
+swift build
+swift test                    # unit and integration tests (Swift Testing)
+bash Scripts/e2e/run-all.sh   # 16 end-to-end scenarios with real FSEvents and a manual clock
+```
+
+The end-to-end scripts run in temporary directories through the `gatefs-lab` CLI and never touch a production state directory. CI runs the full suite on macOS 26 and macOS 27. Coverage by layer, the T01–T16 / U1–U4 scenario mapping and the OS matrix are in [Docs/Testing.md](Docs/Testing.md).
+
+### Project layout
+
+| Module | Responsibility |
+|---|---|
+| `GateFSContracts` | Shared types: rules, policies, manifests, errors, JSON codec |
+| `GateFSCore` | Pure logic: unit planning, change tracking, restore planning, text diff |
+| `GateFSLocal` | File system access: FSEvents, scanning, stable reads, locking, preflight |
+| `GateFSStore` | SQLite records and the immutable content store |
+| `GateFSEngine` | The protection actor that ties everything together, plus restore execution |
+| `GateFSIPC` | Unix socket framing and peer identity checks |
+| `GateFSApp` | SwiftUI menu bar app, notifications, the service and headless mode |
+| `gatefs` | Read-only CLI shipped inside the app |
+| `gatefs-lab` | Development-only CLI for tests and CI; never shipped |
+
+The app is the single writer: one process owns the engine, the database and the watchers.
+
+### Lab CLI
+
+`gatefs-lab` drives an isolated temporary root and state directory with a controllable clock. `package_app.sh` fails if any `*lab*` file ends up in `GateFS.app`.
+
+```sh
+swift build
+session="$(.build/debug/gatefs-lab start --clock manual)"
+lab() { .build/debug/gatefs-lab --session "$session" "$@"; }
+
+root="$(lab root)"
+mkdir -p "$root/skills"
+lab add skills --kind skills --mode auto-revert --delay 30
+lab wait --state ready --timeout 10
+
+mkdir -p "$root/skills/demo"
+printf 'draft\n' > "$root/skills/demo/SKILL.md"
+lab wait --unit demo --state pending --added 1 --timeout 10
+
+lab advance 29
+lab advance 1
+lab wait --unit demo --state reverted --timeout 10
+lab stop
+```
+
+`start` prints a session token; every other subcommand except `list` and `--help` requires `--session <token>`. Subcommands include `add`, `wait`, `changes`, `diff`, `accept`, `revert`, `advance`, `restart`, `status`, `events`, `history`, `locks`, `unlock`, `reconcile`, `wake`, `repair`, `recheck` and `fault` (`fail-next-revert <msg>`, `crash-after-step <N>`, `clear`, `show`). See [PRD §7.2](Docs/PRD-v0.3.md) for the design.
 
 ## Known limitations
 
-- UI snapshots are rendered with `ImageRenderer` using stand-ins for AppKit controls: they check that view logic does not crash and the rough layout, not pixel-accurate control rendering.
-- Preflight rejects any symlinked path component (use `/private/tmp`, not `/tmp`); the app resolves realpath before registering a rule.
-- Deleting an empty Skill directory cannot be detected, because manifests contain no empty-directory entries.
-- **block** is built on `UF_IMMUTABLE` (`uchg`): write handles opened before the lock, pre-existing writable mappings, moving the parent directory and clearing the flag as the file owner all bypass it. It guards against accidental writes, not against a same-user process that intends to bypass it.
-- The app trusts the cdhash of the `gatefs` binary currently inside its bundle; under ad-hoc signing, a same-user process that can write to `GateFS.app/Contents/MacOS/` could replace it. The service exposes only read-only queries, so this is defense in depth, not a security boundary.
+- **block** relies on `UF_IMMUTABLE` (`uchg`). Write handles opened before the lock, existing writable mappings, moving the parent directory, or the file owner clearing the flag all bypass it. It stops accidental writes, not a same-user process determined to get around it.
+- Paths containing a symlinked component are rejected (use `/private/tmp`, not `/tmp`); the app resolves the real path before registering a rule.
+- Deleting an empty Skill directory is not detected, because manifests have no entries for empty directories.
+- The app trusts the cdhash of the `gatefs` binary inside its own bundle. Under ad-hoc signing, a same-user process able to write to `GateFS.app/Contents/MacOS/` could replace it. Since the service only exposes read-only queries, this is defense in depth rather than a security boundary.
+- UI snapshot tests use `ImageRenderer` with stand-ins for AppKit controls; they verify view logic and rough layout, not pixel-accurate rendering.
 
-See section 5 of [Docs/Testing.md](Docs/Testing.md) for the full list.
+The full list is in [Testing.md §5](Docs/Testing.md).
+
+## Documentation
+
+- [Docs/PRD-v0.3.md](Docs/PRD-v0.3.md) — product requirements, architecture and delivery plan (Chinese)
+- [Docs/Testing.md](Docs/Testing.md) — test layers, scenario coverage, OS matrix and known limitations (Chinese)
+- Probe reports from macOS 27.3.1:
+  - [lock-probe](Docs/probes/lock-probe-macos-27.3.md) — boundaries of `UF_IMMUTABLE` protection
+  - [xpc-probe](Docs/probes/xpc-probe-macos-27.3.md) — XPC feasibility with anonymous endpoints
+  - [peerid-probe](Docs/probes/peerid-probe-macos-27.3.md) — peer identity and signature verification
