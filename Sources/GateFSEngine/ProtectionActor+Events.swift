@@ -78,6 +78,10 @@ extension ProtectionActor {
             }
         }
         deadlineTasks.removeAll()
+        for continuation in eventContinuations.values {
+            continuation.finish()
+        }
+        eventContinuations.removeAll()
     }
 
     /// Call after wake or a large wall-clock jump: full reconcile and fresh timers.
@@ -164,6 +168,7 @@ extension ProtectionActor {
             unitRecords[record.ruleID, default: [:]][record.unit] = updatedUnit
             trackers[record.ruleID, default: [:]][record.unit] = tracker
             cancelDeadline(ruleID: record.ruleID, unit: record.unit)
+            emit(.changeClosed(record.id, state: .accepted))
 
         case .revert:
             guard tracker.generation == expected.generation,
@@ -513,6 +518,7 @@ extension ProtectionActor {
                 detail: trigger
             )
         )
+        emit(.changeClosed(changeID, state: .reverted))
     }
 
     func recordProgress(_ operationID: UUID, _ progress: RestoreProgress, now: Date) {
@@ -539,6 +545,7 @@ extension ProtectionActor {
             )
         )
         cancelDeadline(ruleID: record.ruleID, unit: record.unit)
+        emit(.conflict(conflicted.id, reason: reason))
     }
 
     // MARK: - Helpers

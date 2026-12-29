@@ -27,6 +27,8 @@ public actor ProtectionActor {
     var deadlineGenerations: [UUID: [String: UInt64]] = [:]
     /// Units paused after repeated automatic reverts (PRD 5.4); persisted as a rule reason.
     var pausedUnits: [UUID: Set<String>] = [:]
+    /// Live UI event streams keyed by stream id; managed by ProtectionActor+UI.swift.
+    var eventContinuations: [UUID: AsyncStream<EngineEvent>.Continuation] = [:]
     var patrolTask: Task<Void, Never>?
     /// True between `startWatching()` and `stopWatching()`; a register while armed with no rules creates the watcher.
     var watchingRequested = false
@@ -395,6 +397,7 @@ public actor ProtectionActor {
         } else {
             await refreshWatcherIfNeeded()
         }
+        emit(.ruleRegistered(rule.id))
         return status(for: rule.id)
     }
 
@@ -519,6 +522,7 @@ public actor ProtectionActor {
         } else {
             await refreshWatcherIfNeeded()
         }
+        emit(.ruleRegistered(rule.id))
         return status(for: rule.id)
     }
 
@@ -606,6 +610,7 @@ public actor ProtectionActor {
     /// Block rules only verify their locks; they never scan for changes or produce change records.
     private func reconcileBlock(ruleID: UUID, record: RuleRecord, now: Date) throws {
         var record = record
+        let previousHealth = record.health
         let plan = try lockPlan(for: record)
         let drifts = lockManager.verify(plan)
         if drifts.isEmpty {
@@ -637,6 +642,9 @@ public actor ProtectionActor {
         record.lastReconcileAt = now
         try store.saveRule(record)
         ruleRecords[ruleID] = record
+        if record.health != previousHealth {
+            emit(.ruleHealthChanged(ruleID, record.health))
+        }
     }
 
     /// Test seam for injecting a failing chflags path (Swift does not allow mutating actor state from outside).
@@ -761,6 +769,8 @@ public actor ProtectionActor {
             return
         }
 
+        let previousHealth = record.health
+
         // Root identity drift means the rule no longer refers to the object it was created on.
         guard let rootAttributes = try? PathInspector.attributes(atPath: record.rule.path),
               rootAttributes.identity.description == record.rootIdentity
@@ -769,6 +779,9 @@ public actor ProtectionActor {
             record.reasons = ["root replaced or missing"]
             try store.saveRule(record)
             ruleRecords[id] = record
+            if record.health != previousHealth {
+                emit(.ruleHealthChanged(id, record.health))
+            }
             return
         }
 
@@ -783,6 +796,9 @@ public actor ProtectionActor {
                 record.reasons = ["root replaced or missing"]
                 try store.saveRule(record)
                 ruleRecords[id] = record
+                if record.health != previousHealth {
+                    emit(.ruleHealthChanged(id, record.health))
+                }
                 return
             }
             for child in children where child.type == .directory || child.type == .file {
@@ -909,6 +925,7 @@ public actor ProtectionActor {
                         )
                     )
                 }
+                emit(.changeOpened(changeID))
             case .merged(let changeID, _):
                 guard var changeRecord = try store.change(id: changeID) else {
                     throw GateFSError.storageFailure("active change record missing")
@@ -933,6 +950,7 @@ public actor ProtectionActor {
                 if tracker.deadline.map({ $0 > now }) ?? true {
                     deadlineGenerations[id, default: [:]][rel] = tracker.generation
                 }
+                emit(.changeMerged(changeID, generation: tracker.generation))
             case .externallyReverted(let changeID):
                 guard var changeRecord = try store.change(id: changeID) else {
                     throw GateFSError.storageFailure("active change record missing")
@@ -952,6 +970,7 @@ public actor ProtectionActor {
                     )
                 }
                 cancelDeadline(ruleID: id, unit: rel)
+                emit(.changeClosed(changeID, state: .externallyReverted))
             case .clean, .accepted:
                 break
             }
@@ -1007,6 +1026,9 @@ public actor ProtectionActor {
         record.lastReconcileAt = now
         try store.saveRule(record)
         ruleRecords[id] = record
+        if record.health != previousHealth {
+            emit(.ruleHealthChanged(id, record.health))
+        }
     }
 
     /// One unit change opened during a reconcile pass, used for cross-unit move detection.
@@ -1104,6 +1126,9 @@ public actor ProtectionActor {
         try store.saveRule(record)
         ruleRecords[ruleID] = record
         try await reconcile(ruleID)
+        if let updated = ruleRecords[ruleID] {
+            emit(.ruleHealthChanged(ruleID, updated.health))
+        }
         return status(for: ruleID)
     }
 
@@ -1196,6 +1221,7 @@ public actor ProtectionActor {
             patrolTask?.cancel()
             patrolTask = nil
         }
+        emit(.ruleRemoved(ruleID))
         return releaseOutcome
     }
 
@@ -1312,7 +1338,8 @@ public actor ProtectionActor {
         (try? PathInspector.attributes(atPath: unitRoot(rule: rule, rel: rel))) != nil
     }
 
-    private func status(for id: UUID) -> RuleStatus {
+    // Internal rather than private: the UI extension in ProtectionActor+UI.swift returns it from setPolicy.
+    func status(for id: UUID) -> RuleStatus {
         guard let record = ruleRecords[id] else {
             // Callers only ask for ids they just inserted; keep a well-formed fallback without force unwrapping.
             return RuleStatus(
