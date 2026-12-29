@@ -13,6 +13,9 @@ usage: gatefs-lab <command> [options]
   changes [--json] --session <token>
   diff <changeID> [--json] --session <token>
   wait --state <ready|pending|conflict|externally-reverted|accepted|reverted> [--unit U] [--added N] [--modified N] [--removed N] [--timeout S] --session <token>
+  accept <changeID> [--generation N] --session <token>
+  revert <changeID> [--generation N] --session <token>
+  history [--json] [--limit N] --session <token>
   advance <seconds> --session <token>
 """
 
@@ -82,6 +85,15 @@ private func run(_ arguments: [String]) throws -> Int32 {
     case "wait":
         _ = try Commands.parseWait(commandArguments)
         try Client.send(LabRequest(command: "wait", arguments: commandArguments), session: session)
+    case "accept":
+        _ = try Commands.parseDecision(commandArguments)
+        try Client.send(LabRequest(command: "accept", arguments: commandArguments), session: session)
+    case "revert":
+        _ = try Commands.parseDecision(commandArguments)
+        try Client.send(LabRequest(command: "revert", arguments: commandArguments), session: session)
+    case "history":
+        _ = try Commands.parseHistory(commandArguments)
+        try Client.send(LabRequest(command: "history", arguments: commandArguments), session: session)
     case "advance":
         _ = try Commands.parseAdvance(commandArguments)
         try Client.send(LabRequest(command: "advance", arguments: commandArguments), session: session)

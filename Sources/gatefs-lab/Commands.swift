@@ -31,6 +31,18 @@ struct WaitSpec {
     let timeout: Int
 }
 
+/// Parsed arguments for `accept` and `revert`.
+struct DecisionSpec {
+    let id: String
+    let generation: UInt64?
+}
+
+/// Parsed arguments for `history`.
+struct HistorySpec {
+    let json: Bool
+    let limit: Int
+}
+
 /// Daemon-side implementation of every lab command. Each returns the text for client stdout.
 enum Commands {
     static func handle(_ request: LabRequest, engine: ProtectionActor) async throws -> String {
@@ -71,11 +83,25 @@ enum Commands {
         case "wait":
             let spec = try mapped { try parseWait(request.arguments) }
             return try await wait(spec: spec, engine: engine)
+        case "accept":
+            let spec = try mapped { try parseDecision(request.arguments) }
+            return try await applyDecision(spec, action: .accept, engine: engine)
+        case "revert":
+            let spec = try mapped { try parseDecision(request.arguments) }
+            return try await applyDecision(spec, action: .revert, engine: engine)
+        case "history":
+            let spec = try mapped { try parseHistory(request.arguments) }
+            let list = try await engine.history(limit: spec.limit)
+            if spec.json {
+                return try encodeLine(ChangesOutput(schemaVersion: 1, changes: list))
+            }
+            return list.map(historyLine).joined(separator: "\n")
         case "advance":
             let seconds = try mapped { try parseAdvance(request.arguments) }
             try await engine.advanceClock(bySeconds: seconds)
             return "ok"
         case "stop":
+            await engine.stopWatching()
             Task.detached {
                 try? await Task.sleep(for: .milliseconds(100))
                 exit(0)
@@ -185,30 +211,94 @@ enum Commands {
         return seconds
     }
 
+    static func parseDecision(_ raw: [String]) throws -> DecisionSpec {
+        let args = try Arguments(raw, flagNames: [])
+        guard args.positional.count == 1, let id = args.positional.first else {
+            throw UsageError(message: "decision requires exactly one change id")
+        }
+        var generation: UInt64?
+        if let rawGeneration = args.string("--generation") {
+            guard let parsed = UInt64(rawGeneration) else {
+                throw UsageError(message: "expected a non-negative integer for --generation, got '\(rawGeneration)'")
+            }
+            generation = parsed
+        }
+        return DecisionSpec(id: id, generation: generation)
+    }
+
+    static func parseHistory(_ raw: [String]) throws -> HistorySpec {
+        let args = try Arguments(raw, flagNames: ["--json"])
+        guard args.positional.isEmpty else {
+            throw UsageError(message: "history takes no positional arguments")
+        }
+        let limit = try args.int("--limit") ?? 50
+        guard limit >= 0 else {
+            throw UsageError(message: "--limit must not be negative")
+        }
+        return HistorySpec(json: args.bool("--json"), limit: limit)
+    }
+
+    // MARK: - Decisions
+
+    private static func applyDecision(_ spec: DecisionSpec, action: Decision, engine: ProtectionActor) async throws -> String {
+        guard let id = UUID(uuidString: spec.id) else {
+            throw GateFSError.invalidArgument("invalid change id")
+        }
+        let before = try await engine.history(limit: 500)
+        guard let current = before.first(where: { $0.id == id }) else {
+            throw GateFSError.invalidArgument("unknown change")
+        }
+        let revision = Revision(
+            changeID: id,
+            generation: spec.generation ?? current.generation,
+            manifestDigest: current.candidateDigest
+        )
+        try await engine.decide(action, expected: revision)
+        let after = try await engine.history(limit: 500)
+        guard let updated = after.first(where: { $0.id == id }) else {
+            throw GateFSError.invalidArgument("unknown change")
+        }
+        return try encodeLine(updated)
+    }
+
     // MARK: - Wait
 
     private static func wait(spec: WaitSpec, engine: ProtectionActor) async throws -> String {
-        switch spec.state {
-        case "ready":
+        if spec.state == "ready" {
             return try await waitReady(timeout: spec.timeout, engine: engine)
-        case "pending", "conflict":
-            guard let target = ChangeState(rawValue: spec.state) else {
-                throw GateFSError.invalidArgument("invalid state: \(spec.state)")
-            }
-            let deadline = Date().addingTimeInterval(TimeInterval(max(spec.timeout, 0)))
-            while true {
-                let list = try await engine.pending()
-                if let match = list.first(where: { matches($0, target: target, spec: spec) }) {
-                    return try encodeLine(match)
-                }
-                if Date() >= deadline { break }
-                try await Task.sleep(for: .milliseconds(50))
-            }
-            throw GateFSError.timedOut("wait timed out after \(spec.timeout)s for state \(spec.state)")
-        default:
-            // State transitions for these outcomes arrive with PR3.
-            throw GateFSError.unsupported("state \(spec.state) is not waitable yet")
         }
+        guard let target = ChangeState(rawValue: spec.state) else {
+            throw GateFSError.invalidArgument("invalid state: \(spec.state)")
+        }
+        let deadline = Date().addingTimeInterval(TimeInterval(max(spec.timeout, 0)))
+        // Records already in the target state when the wait begins are baseline. The lab clock can be frozen
+        // (manual clock), so a record's timestamp cannot tell old from new; identity can.
+        let baselineIds = Set(
+            try await engine.history(limit: 200)
+                .filter { $0.state == target }
+                .map(\.id)
+        )
+        while true {
+            let candidates: [ChangeSummary]
+            switch target {
+            case .pending, .conflict:
+                candidates = try await engine.pending()
+            case .reverted, .accepted, .externallyReverted, .checking, .applying:
+                candidates = try await engine.history(limit: 200)
+            }
+            let matching = candidates.filter { matches($0, target: target, spec: spec) }
+            // A record that entered the target state after the wait began always wins over pre-existing ones;
+            // a matching baseline record is still returned so an already-satisfied wait resolves immediately.
+            if let fresh = matching.first(where: { !baselineIds.contains($0.id) }) {
+                return try encodeLine(fresh)
+            }
+            if let existing = matching.first {
+                return try encodeLine(existing)
+            }
+            if Date() >= deadline { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        throw GateFSError.timedOut("wait timed out after \(spec.timeout)s for state \(spec.state)")
     }
 
     private static func waitReady(timeout: Int, engine: ProtectionActor) async throws -> String {
@@ -252,6 +342,17 @@ enum Commands {
             change.unit,
             counts,
             deadline,
+        ].joined(separator: "\t")
+    }
+
+    private static func historyLine(_ change: ChangeSummary) -> String {
+        let counts = "+\(change.added)m\(change.modified)~\(change.removed)"
+        return [
+            change.id.uuidString.lowercased(),
+            change.state.rawValue,
+            change.unit,
+            counts,
+            change.reason ?? "-",
         ].joined(separator: "\t")
     }
 

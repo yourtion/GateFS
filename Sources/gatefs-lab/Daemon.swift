@@ -67,10 +67,18 @@ enum Daemon {
                 clock = SystemClock()
             }
             let engine = try await ProtectionActor.open(stateDirectory: SessionLayout.state(sessionDirectory), clock: clock)
+            // A fresh session has no rule roots yet and `startWatching()` rejects an empty path set; the first
+            // successful `add` below arms the watcher instead.
+            if !(try await engine.status().rules.isEmpty) {
+                try await engine.startWatching()
+            }
             let server = UnixSocketServer(path: SessionLayout.socket(sessionDirectory))
             let watchdog = IdleWatchdog()
             try await server.start { request in
                 let output = try await Commands.handle(request, engine: engine)
+                if request.command == "add" {
+                    try await engine.startWatching()
+                }
                 await watchdog.touch()
                 return output
             }
