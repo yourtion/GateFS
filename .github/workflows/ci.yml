@@ -78,79 +78,13 @@ jobs:
       - name: Unit tests
         run: swift test
 
-      # Temporary diagnosis for the Unix socket tests that time out on hosted runners.
-      - name: Diagnose IPC tests
-        if: always()
-        run: |
-          echo "TMPDIR=$TMPDIR"
-          echo "ulimit -n soft=$(ulimit -n) hard=$(ulimit -Hn)"
-          echo "sysctl kern.ipc.somaxminconn=$(sysctl -n kern.ipc.somaxminconn 2>/dev/null)"
-          echo "--- IPC tests alone, no parallelism ---"
-          swift test --filter GateFSIPCTests --no-parallel 2>&1 | grep -E "✘|✔ Test|Caught|Expectation|signal" || true
-          echo "--- minimal dispatch-source socket probe ---"
-          cat > /tmp/probe.swift <<'EOF'
-          import Darwin
-          import Foundation
-
-          let path = FileManager.default.temporaryDirectory.path + "/probe-\(getpid()).sock"
-          unlink(path)
-          let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-          precondition(fd >= 0)
-          var address = sockaddr_un()
-          address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-          address.sun_family = sa_family_t(AF_UNIX)
-          _ = path.withCString { strncpy(&address.sun_path.0, $0, 103) }
-          let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-          }
-          print("path bytes:", path.utf8.count, "bind:", bound, "listen:", listen(fd, 16) == 0)
-          let flags = fcntl(fd, F_GETFL, 0)
-          _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-          let accepted = DispatchSemaphore(value: 0)
-          let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue.global())
-          var hits = 0
-          source.setEventHandler {
-              hits += 1
-              let client = accept(fd, nil, nil)
-              print("read source fired hit #\(hits) accept ->", client, client < 0 ? String(cString: strerror(errno)) : "")
-              if client >= 0 { close(client); accepted.signal() }
-          }
-          source.resume()
-          let clientFD = socket(AF_UNIX, SOCK_STREAM, 0)
-          let connected = withUnsafePointer(to: &address) {
-              $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-          }
-          print("client connect:", connected, connected == 0 ? "" : String(cString: strerror(errno)))
-          print("wait for accept:", accepted.wait(timeout: .now() + 5) == .success)
-          source.cancel()
-          close(clientFD)
-          close(fd)
-          unlink(path)
-          EOF
-          swiftc -O -o /tmp/probe /tmp/probe.swift && /tmp/probe
-          echo "--- capture probe: LOCAL_PEERTOKEN on a socket pair ---"
-          cat > /tmp/capture.swift <<'EOF'
-          import Darwin
-          var pair: [Int32] = [-1, -1]
-          _ = socketpair(AF_UNIX, SOCK_STREAM, 0, &pair)
-          var token = audit_token_t()
-          var length = socklen_t(MemoryLayout<audit_token_t>.size)
-          let result = getsockopt(pair[0], SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length)
-          print("getsockopt LOCAL_PEERTOKEN ->", result, result == 0 ? "len=\(length) pid=\(Int32(bitPattern: token.val.5))" : String(cString: strerror(errno)))
-          close(pair[0]); close(pair[1])
-          EOF
-          swiftc -O -o /tmp/capture /tmp/capture.swift && /tmp/capture
-
       - name: End-to-end scripts
-        if: always()
         run: bash Scripts/e2e/run-all.sh
 
       - name: Package app
-        if: always()
         run: ./Scripts/package_app.sh
 
       - name: Snapshot smoke
-        if: always()
         run: |
           GateFS.app/Contents/MacOS/GateFSApp --snapshot snapshots
           ls -l snapshots/*.png
