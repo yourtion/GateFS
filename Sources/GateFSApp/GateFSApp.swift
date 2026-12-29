@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Darwin
 import GateFSContracts
 
 private struct SnapshotRenderingKey: EnvironmentKey {
@@ -120,11 +121,32 @@ struct RootView: View {
 /// and removes the endpoint file on the way out.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Retained for the process lifetime; a deallocated signal source stops firing.
+    private var signalSources: [DispatchSourceSignal] = []
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installSignalHandlers()
         Task { @MainActor in
             await AppModel.shared.start()
             await NotificationService.shared.requestAuthorization()
+        }
+    }
+
+    /// SIGTERM/SIGINT (for example `kill`) take the same cleanup path as a normal quit, removing
+    /// endpoint.json and stopping the IPC server so a later start does not find a stale endpoint.
+    private func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT] {
+            Darwin.signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated {
+                    AppModel.shared.service?.shutdownForExit()
+                }
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
         }
     }
 

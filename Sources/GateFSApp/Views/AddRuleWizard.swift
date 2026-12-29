@@ -2,7 +2,7 @@ import SwiftUI
 import GateFSContracts
 import GateFSLocal
 
-/// Simple add-rule flow: enter and check a path, review the effect, confirm.
+/// Five-step add-rule flow: preflight, review, confirm, baseline, verified.
 struct AddRuleWizard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -43,6 +43,9 @@ struct AddRuleWizard: View {
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 8) {
+                Text("Step \(step) of 5 · \(stepName)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 if isSnapshot {
                     Text(stepTitle)
                         .font(.headline)
@@ -50,11 +53,15 @@ struct AddRuleWizard: View {
                 Group {
                     switch step {
                     case 1:
-                        stepOne
+                        stepPreflight
                     case 2:
-                        stepTwo
+                        stepReview
+                    case 3:
+                        stepConfirm
+                    case 4:
+                        stepBaseline
                     default:
-                        stepThree
+                        stepVerified
                     }
                 }
             }
@@ -66,7 +73,7 @@ struct AddRuleWizard: View {
 
     // MARK: - Steps
 
-    private var stepOne: some View {
+    private var stepPreflight: some View {
         VStack(alignment: .leading, spacing: 12) {
             if isSnapshot {
                 // ImageRenderer draws TextField as a placeholder glyph.
@@ -124,7 +131,25 @@ struct AddRuleWizard: View {
         }
     }
 
-    private var stepTwo: some View {
+    private var stepReview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Path: \(displayPath)")
+            Text("Kind: \(kindName)")
+            Text("Policy: \(policyDescription)")
+            if let checkSummary {
+                Text(checkSummary)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Button("Back") { step = 1 }
+                Button("Continue") { step = 3 }
+            }
+            Spacer()
+        }
+    }
+
+    private var stepConfirm: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Path: \(displayPath)")
             Text("Kind: \(kindName)")
@@ -133,14 +158,26 @@ struct AddRuleWizard: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             HStack {
-                Button("Back") { step = 1 }
+                Button("Back") { step = 2 }
                 Button("Confirm") { confirm() }
             }
             Spacer()
         }
     }
 
-    private var stepThree: some View {
+    private var stepBaseline: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Baseline…")
+                .font(.headline)
+            ProgressView()
+            Text("Saving the baseline and verifying the target has not changed.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    private var stepVerified: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(resultFailed ? "Not protected" : "Protected")
                 .font(.headline)
@@ -175,16 +212,21 @@ struct AddRuleWizard: View {
         let policy = selectedPolicy
         let enteredPath = path
         let enteredKind = kind
+        resultFailed = false
+        resultMessage = nil
+        step = 4
         Task {
             await model.addRule(path: enteredPath, kind: enteredKind, policy: policy)
             if let error = model.errorMessage {
                 resultFailed = true
-                resultMessage = error
+                resultMessage = error.contains("target changed during registration")
+                    ? "The target changed while the baseline was taken; nothing was saved. Check it again."
+                    : error
             } else {
                 resultFailed = false
                 resultMessage = "Protected"
             }
-            step = 3
+            step = 5
         }
     }
 
@@ -246,14 +288,26 @@ struct AddRuleWizard: View {
         }
     }
 
-    private var stepTitle: String {
-        switch step {
+    private func stepName(at index: Int) -> String {
+        switch index {
         case 1:
-            return "Add Rule"
+            return "Preflight"
         case 2:
+            return "Review"
+        case 3:
             return "Confirm"
+        case 4:
+            return "Baseline"
         default:
-            return "Result"
+            return "Verified"
         }
+    }
+
+    private var stepName: String {
+        stepName(at: step)
+    }
+
+    private var stepTitle: String {
+        stepName
     }
 }

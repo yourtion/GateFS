@@ -45,9 +45,12 @@ let package = Package(
         // Read-only CLI; talks to the app over GateFSIPC.
         .executableTarget(name: "gatefs", dependencies: ["GateFSContracts", "GateFSIPC"]),
         // Menu-bar app: owns the engine and serves the CLI.
+        // Resources/ holds the bundle's Info.plist and entitlements; package_app.sh reads them
+        // directly, so SwiftPM must not treat them as target sources.
         .executableTarget(
             name: "GateFSApp",
-            dependencies: ["GateFSContracts", "GateFSCore", "GateFSEngine", "GateFSIPC", "GateFSLocal"]
+            dependencies: ["GateFSContracts", "GateFSCore", "GateFSEngine", "GateFSIPC", "GateFSLocal"],
+            exclude: ["Resources"]
         ),
         .testTarget(
             name: "GateFSEngineTests",

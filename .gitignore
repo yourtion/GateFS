@@ -5,4 +5,5 @@ dist/
 *.icns
 xcuserdata/
 .zcode/
-GateFS.app
+GateFS.app/
+snapshots/

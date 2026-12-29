@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Deliberately empty.
+
+	  GateFS must stay unsandboxed: it protects arbitrary user paths
+	  (~/.agents/skills, project directories, single files), watches them with
+	  FSEvents, and sets or clears file flags with chflags. App Sandbox would
+	  confine all three to a container the user's tools never write to.
+
+	  Under Hardened Runtime it needs no exceptions: no JIT, no unsigned
+	  memory, no DYLD interposing, no library validation opt-out. The embedded
+	  read-only CLI is signed separately before the app, and the app trusts
+	  exactly that binary's cdhash at runtime.
+	-->
+</dict>
+</plist>

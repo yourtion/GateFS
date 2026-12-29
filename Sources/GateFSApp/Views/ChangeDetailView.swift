@@ -121,13 +121,33 @@ struct ChangeDetailView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer()
-            if file.oldExecutable != file.newExecutable {
-                Text("exec").font(.caption2).foregroundStyle(.secondary)
+            Text(sizeText(for: file))
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+            if let marker = execMarker(for: file) {
+                Text(marker).font(.caption2).foregroundStyle(.secondary)
             }
             Text(file.isDirectory ? "dir" : file.kind.rawValue)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    /// `old → new`, collapsed to one value when unchanged; missing sizes render as an en dash.
+    private func sizeText(for file: FileTextDiff) -> String {
+        let old = file.oldSize.map(String.init)
+        let new = file.newSize.map(String.init)
+        if let old, let new, old == new { return old }
+        if old == nil, new == nil { return "–" }
+        return "\(old ?? "–") → \(new ?? "–")"
+    }
+
+    /// `exec +` when the executable bit was added, `exec −` when it was removed.
+    private func execMarker(for file: FileTextDiff) -> String? {
+        let old = file.oldExecutable ?? false
+        let new = file.newExecutable ?? false
+        guard old != new else { return nil }
+        return new ? "exec +" : "exec −"
     }
 
     @ViewBuilder

@@ -263,7 +263,7 @@ enum SnapshotRenderer {
         paths.append(
             try render(
                 AddRuleWizard(
-                    initialStep: 2,
+                    initialStep: 3,
                     initialPath: wizardSamplePath,
                     initialKind: .skillsRoot,
                     initialPolicy: "auto-revert",
@@ -278,6 +278,20 @@ enum SnapshotRenderer {
             try render(
                 SettingsView().environment(model),
                 name: "06-settings.png",
+                directory: directoryURL
+            )
+        )
+        paths.append(
+            try render(
+                AddRuleWizard(
+                    initialStep: 5,
+                    initialPath: wizardSamplePath,
+                    initialKind: .skillsRoot,
+                    initialPolicy: "auto-revert",
+                    initialDelay: 30
+                )
+                .environment(model),
+                name: "07-wizard-verified.png",
                 directory: directoryURL
             )
         )
