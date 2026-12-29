@@ -172,13 +172,17 @@ public struct RestoreExecutor {
         archive: (String, Data) throws -> Void
     ) throws {
         let path = Self.join(unitRoot, step.relativePath)
-        let current = try reader.readFile(atPath: path).data
-        guard Digesting.sha256Hex(current) == step.expectedCurrentDigest else {
+        let currentContent = try reader.readFile(atPath: path)
+        guard Digesting.sha256Hex(currentContent.data) == step.expectedCurrentDigest else {
             throw GateFSError.busy("file changed since the plan: \(step.relativePath)")
         }
-        try archive(step.relativePath, current)
+        try archive(step.relativePath, currentContent.data)
         let target = try Self.loadTarget(for: step, content: content)
-        try Self.replaceFile(atPath: path, with: target, executable: step.executable)
+        try Self.replaceFile(
+            atPath: path,
+            with: target,
+            mode: Self.resolveMode(step, current: currentContent.attributes.mode & 0o777)
+        )
     }
 
     private func recreateMissingDirectory(_ step: RestoreStep, unitRoot: String) throws {
@@ -198,7 +202,7 @@ public struct RestoreExecutor {
         content: (String) throws -> Data?
     ) throws {
         let path = Self.join(unitRoot, step.relativePath)
-        let mode: mode_t = step.executable ? 0o755 : 0o644
+        let mode = Self.resolveMode(step, current: nil)
         let fd = path.withCString { open($0, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode) }
         guard fd >= 0 else {
             let code = errno
@@ -236,17 +240,25 @@ public struct RestoreExecutor {
 
     private func setExecutableBit(_ step: RestoreStep, unitRoot: String) throws {
         let path = Self.join(unitRoot, step.relativePath)
-        let current = try reader.readFile(atPath: path).data
-        guard Digesting.sha256Hex(current) == step.expectedCurrentDigest else {
+        let currentContent = try reader.readFile(atPath: path)
+        guard Digesting.sha256Hex(currentContent.data) == step.expectedCurrentDigest else {
             throw GateFSError.busy("file changed since the plan: \(step.relativePath)")
         }
-        let mode: mode_t = step.executable ? 0o755 : 0o644
+        let mode = Self.resolveMode(step, current: currentContent.attributes.mode & 0o777)
         guard chmod(path, mode) == 0 else {
             throw Self.posixError(errno, operation: "chmod", path: path)
         }
     }
 
     // MARK: - File helpers
+
+    /// Permission bits for a file the step writes: the recorded baseline mode when there is one, otherwise
+    /// the mode of the file being replaced (baselines that predate mode recording), otherwise 0o600 so a
+    /// sensitive file is never widened. The executable bits always follow the step.
+    private static func resolveMode(_ step: RestoreStep, current: UInt16?) -> mode_t {
+        let base = mode_t(step.mode ?? current ?? 0o600)
+        return (base & ~mode_t(0o111)) | (step.executable ? mode_t(0o111) : 0)
+    }
 
     private static func loadTarget(
         for step: RestoreStep,
@@ -262,9 +274,8 @@ public struct RestoreExecutor {
     }
 
     /// Same-directory temp file → writeAll → fsync → fchmod → close → rename → fsync directory.
-    private static func replaceFile(atPath path: String, with data: Data, executable: Bool) throws {
+    private static func replaceFile(atPath path: String, with data: Data, mode: mode_t) throws {
         let directory = directoryName(of: path)
-        let mode: mode_t = executable ? 0o755 : 0o644
 
         var template = Array((directory + "/.gatefs-restore.XXXXXX").utf8CString)
         let fd = template.withUnsafeMutableBufferPointer { buffer in

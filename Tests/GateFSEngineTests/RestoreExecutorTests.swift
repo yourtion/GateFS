@@ -465,3 +465,84 @@ private func expectNoTempFiles(in dir: TempDir) throws {
     #expect(try readText(dir, "g.txt") == "g1")
     try expectNoTempFiles(in: dir)
 }
+
+@Test func apply_restoresRecordedMode_insteadOfWideningTo644() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let baselineDir = try TempDir()
+    defer { baselineDir.remove() }
+    try baselineDir.write("cfg.toml", "token = \"a\"", mode: 0o600)
+    try dir.write("cfg.toml", "token = \"b\"", mode: 0o600)
+    let baseline = try Scanner().scanDirectory(root: baselineDir.path)
+    let candidate = try Scanner().scanDirectory(root: dir.path)
+    let plan = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: candidate)
+    #expect(plan.steps.first?.mode == 0o600)
+    let baselineData = Data("token = \"a\"".utf8)
+    try RestoreExecutor().apply(
+        plan,
+        unitRoot: dir.path,
+        currentDigest: candidate.digest,
+        content: { $0 == Digesting.sha256Hex(baselineData) ? baselineData : nil },
+        archive: { _, _ in }
+    )
+    #expect(try readText(dir, "cfg.toml") == "token = \"a\"")
+    #expect(try mode(dir, "cfg.toml") & 0o777 == 0o600)
+}
+
+@Test func apply_recreatesMissingFileWithRecordedMode() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let baselineDir = try TempDir()
+    defer { baselineDir.remove() }
+    try baselineDir.write("secret", "s", mode: 0o600)
+    let baseline = try Scanner().scanDirectory(root: baselineDir.path)
+    let candidate = try Scanner().scanDirectory(root: dir.path)
+    let plan = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: candidate)
+    #expect(plan.steps.map(\.action) == [.recreateMissing])
+    let data = Data("s".utf8)
+    try RestoreExecutor().apply(
+        plan,
+        unitRoot: dir.path,
+        currentDigest: candidate.digest,
+        content: { _ in data },
+        archive: { _, _ in }
+    )
+    #expect(try mode(dir, "secret") & 0o777 == 0o600)
+}
+
+@Test func apply_legacyStepWithoutMode_inheritsCurrentModeAndDefaultsTo600() throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.write("cfg.toml", "b", mode: 0o600)
+    let baselineBytes = Data("a".utf8)
+    // A manifest from before mode recording: real digests, mode nil.
+    let baseline = Manifest(entries: [
+        ManifestEntry(relativePath: "cfg.toml", kind: .file, executable: false, size: 1, digest: Digesting.sha256Hex(baselineBytes))
+    ])
+    let candidate = Manifest(entries: [
+        ManifestEntry(relativePath: "cfg.toml", kind: .file, executable: false, size: 1, digest: Digesting.sha256Hex(Data("b".utf8)))
+    ])
+    let replace = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: candidate)
+    #expect(replace.steps.first?.mode == nil)
+    try RestoreExecutor().apply(
+        replace,
+        unitRoot: dir.path,
+        currentDigest: candidate.digest,
+        content: { _ in baselineBytes },
+        archive: { _, _ in }
+    )
+    // No recorded mode: the replaced file's own 0600 is kept.
+    #expect(try mode(dir, "cfg.toml") & 0o777 == 0o600)
+
+    try FileManager.default.removeItem(atPath: dir.path("cfg.toml"))
+    let recreate = RestorePlanner.makePlan(changeID: UUID(), baseline: baseline, candidate: Manifest(entries: []))
+    try RestoreExecutor().apply(
+        recreate,
+        unitRoot: dir.path,
+        currentDigest: Manifest.empty.digest,
+        content: { _ in baselineBytes },
+        archive: { _, _ in }
+    )
+    // No recorded mode and nothing to inherit: 0600 rather than 0644.
+    #expect(try mode(dir, "cfg.toml") & 0o777 == 0o600)
+}

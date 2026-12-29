@@ -198,3 +198,30 @@ private func makePartiallyRestoredFixture(
     #expect(saved.result == "interrupted")
     await second.stopWatching()
 }
+
+@Test func T11_crashAfterFirstStep_resumeDoesNotMergeHalfRestoredTree() async throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    let clock = ManualClock(start: t0)
+    let fixture = try await makePartiallyRestoredFixture(dir, clock: clock, restoreFirstFile: true)
+    let store = try StateStore(directory: URL(fileURLWithPath: dir.path("state")))
+    let before = try #require(try store.change(id: fixture.changeID))
+    let mergedBefore = try store.events(ruleID: before.ruleID, limit: 200).filter { $0.kind == "change-merged" }.count
+
+    let second = try await makeActor(dir, clock: clock)
+    try await waitUntil {
+        let history = try await second.history()
+        return history.contains {
+            $0.id == fixture.changeID && $0.state == .reverted && $0.reason == "resumed after restart"
+        }
+    }
+    #expect(contentsEqual(dir.path("cfg/a.txt"), "A1"))
+    #expect(contentsEqual(dir.path("cfg/b.txt"), "B1"))
+    let after = try #require(try store.change(id: fixture.changeID))
+    #expect(after.afterDigest == before.afterDigest)
+    #expect(after.generation == before.generation)
+    let events = try store.events(ruleID: after.ruleID, limit: 200)
+    #expect(events.filter { $0.kind == "change-merged" }.count == mergedBefore)
+    #expect(!events.contains { $0.unit == after.unit && $0.kind == "conflict" })
+    await second.stopWatching()
+}

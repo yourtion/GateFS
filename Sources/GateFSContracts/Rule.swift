@@ -44,6 +44,8 @@ public struct RuleStatus: Codable, Sendable, Hashable {
     public let pendingCount: Int
     public let lastReconcileAt: Date?
     public let reasons: [String]
+    /// Seconds of the auto-revert window; nil for every other mode.
+    public let revertDelay: Int?
 
     public init(
         ruleID: UUID,
@@ -54,7 +56,8 @@ public struct RuleStatus: Codable, Sendable, Hashable {
         unitCount: Int,
         pendingCount: Int,
         lastReconcileAt: Date?,
-        reasons: [String]
+        reasons: [String],
+        revertDelay: Int? = nil
     ) {
         self.ruleID = ruleID
         self.path = path
@@ -65,6 +68,7 @@ public struct RuleStatus: Codable, Sendable, Hashable {
         self.pendingCount = pendingCount
         self.lastReconcileAt = lastReconcileAt
         self.reasons = reasons
+        self.revertDelay = revertDelay
     }
 }
 

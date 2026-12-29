@@ -109,3 +109,31 @@ private func digest(_ text: String) -> String {
     #expect(afterDelete.first?.detail == "+0 ~0 -1")
     #expect(try await actor.pending().isEmpty)
 }
+
+@Test func setPolicy_fromMonitor_capturesBaselineSoLaterRevertWorks() async throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.mkdir("cfg")
+    try dir.write("cfg/a.txt", "A1")
+    let clock = ManualClock(start: t0)
+    let actor = try await makeActor(dir, clock: clock)
+    let status = try await actor.register(path: dir.path("cfg"), kind: .directory, policy: .monitor)
+
+    let store = try StateStore(directory: URL(fileURLWithPath: dir.path("state")))
+    let unit = try #require(try store.units(ruleID: status.ruleID).first)
+    let baseline = try #require(try store.manifest(digest: unit.baselineDigest))
+    let fileDigest = try #require(baseline.entry(at: "a.txt")?.digest)
+    #expect(try store.content.get(fileDigest) == nil)
+
+    let switched = try await actor.setPolicy(ruleID: status.ruleID, policy: .manual)
+    #expect(switched.mode == "manual")
+    #expect(try store.content.get(fileDigest) == Data("A1".utf8))
+
+    try dir.write("cfg/a.txt", "A2")
+    try await actor.reconcile(status.ruleID)
+    let pending = try #require(try await actor.pending().first)
+    try await actor.decide(.revert, expected: pending.revision)
+    #expect(contentsEqual(dir.path("cfg/a.txt"), "A1"))
+    let closed = try #require(try store.change(id: pending.id))
+    #expect(closed.state == .reverted)
+}

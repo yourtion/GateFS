@@ -22,6 +22,10 @@ public actor ProtectionActor {
     var watcher: FSEventWatcher?
     var eventTask: Task<Void, Never>?
     var debounceTasks: [UUID: Task<Void, Never>] = [:]
+    /// Real-clock instant a rule's path first went dirty while its debounce kept being pushed out; after
+    /// `maxDebounceWait` the next event reconciles at once (PRD 3.1: under continuous writes, reconcile at
+    /// least every 2 seconds).
+    var debounceDirtySince: [UUID: ContinuousClock.Instant] = [:]
     var deadlineTasks: [UUID: [String: Task<Void, Never>]] = [:]
     /// Generation of each armed deadline's candidate; a deadline only reverts while it still matches (PRD 3.1).
     var deadlineGenerations: [UUID: [String: UInt64]] = [:]
@@ -34,6 +38,7 @@ public actor ProtectionActor {
     var watchingRequested = false
     let executor: RestoreExecutor
     let quietPeriod: Duration
+    let maxDebounceWait: Duration
     let patrolInterval: Duration
     let faults: FaultInjector
 
@@ -45,6 +50,7 @@ public actor ProtectionActor {
         scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
         clock: any EngineClock,
         quietPeriod: Duration = .milliseconds(300),
+        maxDebounceWait: Duration = .seconds(2),
         patrolInterval: Duration = .seconds(60),
         faults: FaultInjector = FaultInjector()
     ) throws {
@@ -53,6 +59,7 @@ public actor ProtectionActor {
         self.clock = clock
         self.executor = RestoreExecutor()
         self.quietPeriod = quietPeriod
+        self.maxDebounceWait = maxDebounceWait
         self.patrolInterval = patrolInterval
         self.faults = faults
         let directoryLock = try StateDirectoryLock(path: stateDirectory)
@@ -66,6 +73,7 @@ public actor ProtectionActor {
         scanner: GateFSLocal.Scanner = GateFSLocal.Scanner(),
         clock: any EngineClock,
         quietPeriod: Duration = .milliseconds(300),
+        maxDebounceWait: Duration = .seconds(2),
         patrolInterval: Duration = .seconds(60),
         faults: FaultInjector = FaultInjector()
     ) async throws -> ProtectionActor {
@@ -74,6 +82,7 @@ public actor ProtectionActor {
             scanner: scanner,
             clock: clock,
             quietPeriod: quietPeriod,
+            maxDebounceWait: maxDebounceWait,
             patrolInterval: patrolInterval,
             faults: faults
         )
@@ -82,7 +91,7 @@ public actor ProtectionActor {
     }
 
     /// Loads state from the store following PRD 6.1: rules and active changes, unfinished restore operations,
-    /// reconcile, rebuild timers, then resume restorable reverts. Must be called once before any other method;
+    /// resume restorable reverts, reconcile, rebuild timers. Must be called once before any other method;
     /// others throw GateFSError.serviceUnavailable("engine not loaded") before that.
     public func load() async throws {
         // 1. Rules, units, baselines and active changes.
@@ -222,32 +231,8 @@ public actor ProtectionActor {
         // 3. Mark loaded so reconcileAll and the helpers below are usable.
         loaded = true
 
-        // 4. Compare persisted baselines with the current tree. A candidate that only changed while offline
-        //    cannot be reverted at an already-passed deadline; it becomes a conflict for the user to re-check.
-        let reconcileNow = await clock.now()
-        let generationsBefore = pendingGenerations()
-        try await reconcileAll()
-        try await conflictExpiredChanges(
-            generationsBefore: generationsBefore,
-            now: reconcileNow,
-            reason: "deadline passed while offline and the candidate changed; re-check to decide"
-        )
-
-        // 5. Rebuild every timer, expired or not: an expired sleep returns at once and handleDeadline decides
-        //    between restoring and conflicting. Conflicted changes stay parked until re-check.
-        for (ruleID, trackerMap) in trackers {
-            for (unit, tracker) in trackerMap {
-                guard !tracker.isClean,
-                      let changeID = tracker.changeID,
-                      let deadline = tracker.deadline,
-                      let stored = try? store.change(id: changeID),
-                      stored.state != .conflict
-                else { continue }
-                scheduleDeadline(ruleID: ruleID, unit: unit, changeID: changeID, deadline: deadline)
-            }
-        }
-
-        // 6. Continue restorable reverts.
+        // 4. Continue restorable reverts before the reconcile below, which would otherwise read the
+        //    half-restored tree as a new candidate and record a false merge.
         for changeID in resumable {
             guard let change = try? store.change(id: changeID) else { continue }
             _ = try? await performRevert(
@@ -263,6 +248,31 @@ public actor ProtectionActor {
                 stale.result = "interrupted"
                 stale.updatedAt = now
                 try? store.saveOperation(stale)
+            }
+        }
+
+        // 5. Compare persisted baselines with the current tree. A candidate that only changed while offline
+        //    cannot be reverted at an already-passed deadline; it becomes a conflict for the user to re-check.
+        let reconcileNow = await clock.now()
+        let generationsBefore = pendingGenerations()
+        try await reconcileAll()
+        try await conflictExpiredChanges(
+            generationsBefore: generationsBefore,
+            now: reconcileNow,
+            reason: "deadline passed while offline and the candidate changed; re-check to decide"
+        )
+
+        // 6. Rebuild every timer, expired or not: an expired sleep returns at once and handleDeadline decides
+        //    between restoring and conflicting. Conflicted changes stay parked until re-check.
+        for (ruleID, trackerMap) in trackers {
+            for (unit, tracker) in trackerMap {
+                guard !tracker.isClean,
+                      let changeID = tracker.changeID,
+                      let deadline = tracker.deadline,
+                      let stored = try? store.change(id: changeID),
+                      stored.state != .conflict
+                else { continue }
+                scheduleDeadline(ruleID: ruleID, unit: unit, changeID: changeID, deadline: deadline)
             }
         }
     }
@@ -1125,6 +1135,15 @@ public actor ProtectionActor {
         else {
             throw GateFSError.ioFailure("root still replaced: \(record.rule.path)")
         }
+        if record.rule.policy == .block {
+            // Locks GateFS released or failed to apply are not re-locked here (PRD 5.3: the user re-adds the
+            // rule). Without this check an empty lock plan verifies clean and the rule would turn green while
+            // nothing on disk is protected.
+            let locks = try store.locks(ruleID: ruleID)
+            if !locks.allSatisfy({ $0.phase == "applied" }) {
+                throw GateFSError.ioFailure(Self.blockRolledBackReason)
+            }
+        }
         record.health = .running
         record.reasons = []
         try store.saveRule(record)
@@ -1179,7 +1198,8 @@ public actor ProtectionActor {
                     unitCount: unitRecords[record.rule.id]?.count ?? 0,
                     pendingCount: trackers[record.rule.id]?.values.filter { !$0.isClean }.count ?? 0,
                     lastReconcileAt: record.lastReconcileAt,
-                    reasons: record.reasons
+                    reasons: record.reasons,
+                    revertDelay: record.rule.policy.revertDelay
                 )
             }
         let pendingCount = try await pending().count
@@ -1372,7 +1392,8 @@ public actor ProtectionActor {
             unitCount: unitRecords[record.rule.id]?.count ?? 0,
             pendingCount: trackers[record.rule.id]?.values.filter { !$0.isClean }.count ?? 0,
             lastReconcileAt: record.lastReconcileAt,
-            reasons: record.reasons
+            reasons: record.reasons,
+            revertDelay: record.rule.policy.revertDelay
         )
     }
 

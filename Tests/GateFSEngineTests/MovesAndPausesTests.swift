@@ -183,3 +183,65 @@ import GateFSStore
     #expect(await actor.currentFaults() == FaultSpec())
     await actor.stopWatching()
 }
+
+@Test func recheckResetsRepeatedRevertWindow() async throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.mkdir("skills")
+    let clock = ManualClock(start: t0)
+    let actor = try await makeActor(dir, clock: clock)
+    _ = try await actor.register(path: dir.path("skills"), kind: .skillsRoot, policy: .autoRevert(seconds: 10))
+    try await actor.startWatching()
+
+    var seenReverted = Set<UUID>()
+    for iteration in 1...3 {
+        try dir.mkdir("skills/demo")
+        try dir.write("skills/demo/SKILL.md", "v\(iteration)")
+        try await waitUntil {
+            let pending = try await actor.pending()
+            return pending.contains { $0.unit == "demo" }
+        }
+        let previous = seenReverted
+        try await actor.advanceClock(bySeconds: 10)
+        try await waitUntil {
+            let history = try await actor.history()
+            return history.contains {
+                $0.unit == "demo" && $0.state == .reverted && $0.reason == "deadline"
+                    && !previous.contains($0.id)
+            }
+        }
+        let history = try await actor.history()
+        for record in history where record.unit == "demo" && record.state == .reverted {
+            seenReverted.insert(record.id)
+        }
+    }
+
+    // The fourth install parks as conflict; the user re-checks it and it reverts once more.
+    try dir.mkdir("skills/demo")
+    try dir.write("skills/demo/SKILL.md", "v4")
+    try await waitUntil {
+        let pending = try await actor.pending()
+        return pending.contains { $0.unit == "demo" }
+    }
+    let paused = try #require(try await actor.pending().first { $0.unit == "demo" })
+    #expect(paused.state == .conflict)
+    _ = try await actor.recheck(paused.id)
+    try await actor.advanceClock(bySeconds: 10)
+    try await waitUntil {
+        let history = try await actor.history()
+        return history.contains { $0.id == paused.id && $0.state == .reverted }
+    }
+
+    // A fifth install inside the same ten minutes is pending, not paused again.
+    try dir.mkdir("skills/demo")
+    try dir.write("skills/demo/SKILL.md", "v5")
+    try await waitUntil {
+        let pending = try await actor.pending()
+        return pending.contains { $0.unit == "demo" }
+    }
+    let fifth = try #require(try await actor.pending().first { $0.unit == "demo" })
+    #expect(fifth.state == .pending)
+    let status = try await actor.status()
+    #expect(status.rules.first?.reasons.contains { $0.contains("unit demo paused") } != true)
+    await actor.stopWatching()
+}

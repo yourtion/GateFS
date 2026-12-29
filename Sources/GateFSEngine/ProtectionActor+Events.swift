@@ -72,6 +72,7 @@ extension ProtectionActor {
             task.cancel()
         }
         debounceTasks.removeAll()
+        debounceDirtySince.removeAll()
         for tasks in deadlineTasks.values {
             for task in tasks.values {
                 task.cancel()
@@ -231,6 +232,19 @@ extension ProtectionActor {
     }
 
     func scheduleReconcile(ruleID: UUID) {
+        let now = ContinuousClock.now
+        if let since = debounceDirtySince[ruleID], now - since >= maxDebounceWait {
+            // Dirty for the maximum wait: reconcile now instead of pushing the quiet period out again.
+            debounceTasks[ruleID]?.cancel()
+            debounceTasks[ruleID] = Task { [weak self] in
+                guard let self else { return }
+                await self.runDebouncedReconcile(ruleID: ruleID)
+            }
+            return
+        }
+        if debounceDirtySince[ruleID] == nil {
+            debounceDirtySince[ruleID] = now
+        }
         debounceTasks[ruleID]?.cancel()
         let quiet = quietPeriod
         debounceTasks[ruleID] = Task { [weak self] in
@@ -241,13 +255,20 @@ extension ProtectionActor {
             }
             guard !Task.isCancelled else { return }
             guard let self else { return }
-            _ = try? await self.reconcile(ruleID)
+            await self.runDebouncedReconcile(ruleID: ruleID)
         }
+    }
+
+    /// Ends the current dirty window and reconciles; runs on the actor from the debounce task.
+    func runDebouncedReconcile(ruleID: UUID) async {
+        debounceDirtySince[ruleID] = nil
+        _ = try? await reconcile(ruleID)
     }
 
     func cancelDebounce(ruleID: UUID) {
         debounceTasks[ruleID]?.cancel()
         debounceTasks.removeValue(forKey: ruleID)
+        debounceDirtySince.removeValue(forKey: ruleID)
     }
 
     func reconcileAllQuietly() async {
@@ -328,10 +349,18 @@ extension ProtectionActor {
         let now = await clock.now()
         guard let events = try? store.events(ruleID: ruleID, limit: 100) else { return }
         let cutoff = now.addingTimeInterval(-600)
-        let reverts = events.filter {
-            $0.unit == unit && $0.kind == "reverted" && $0.detail == "deadline" && $0.time >= cutoff
+        // Events are newest first. Count only since the user's last decision on this unit: a re-check or
+        // accept starts a fresh window, so one more timeout revert right after a re-check does not trip the
+        // window the user just reviewed.
+        var reverts = 0
+        for event in events {
+            guard event.unit == unit else { continue }
+            if event.kind == "rechecked" || event.kind == "accepted" { break }
+            if event.kind == "reverted" && event.detail == "deadline" && event.time >= cutoff {
+                reverts += 1
+            }
         }
-        guard reverts.count >= 3 else { return }
+        guard reverts >= 3 else { return }
         pausedUnits[ruleID, default: []].insert(unit)
         if var record = ruleRecords[ruleID] {
             Self.appendReason(Self.pausedReason(unit), to: &record.reasons)
@@ -384,7 +413,7 @@ extension ProtectionActor {
         record.reason = nil
         try store.saveChange(record)
 
-        // 1. Rescan: the disk must still match the candidate the plan is built from.
+        // 1. Rescan: the disk must still match the candidate the plan is built from. A resumed restore starts from its verified prefix instead (step 2), so the half-restored tree is not mistaken for a new candidate.
         let current: Manifest
         do {
             current = try rescanUnit(rule: rule, unit: unit)
@@ -394,13 +423,16 @@ extension ProtectionActor {
             try await markConflict(record, reason: reason)
             return
         }
-        guard current.digest == record.afterDigest else {
-            try await markConflict(record, reason: "content differs from the reviewed candidate")
-            return
+        if resumeFrom == 0 {
+            guard current.digest == record.afterDigest else {
+                try await markConflict(record, reason: "content differs from the reviewed candidate")
+                return
+            }
         }
 
         // 2. Plan. A resumed restore replays the original plan from the persisted unfinished operation so
         //    the step indices line up with the prefix already verified on disk.
+        let baseline = try storedManifest(record.beforeDigest)
         var resumeOperation: OperationRecord?
         let plan: RestorePlan
         if resumeFrom > 0 {
@@ -412,8 +444,12 @@ extension ProtectionActor {
                 throw GateFSError.storageFailure("unfinished restore operation missing for resume")
             }
             plan = original
+            // The prefix was verified in load(); verify it again right before writing.
+            guard completedPrefix(plan: plan, rule: rule, unit: unit, baseline: baseline, stepCount: resumeFrom) else {
+                try await markConflict(record, reason: "interrupted restore left the tree in an unexpected state")
+                return
+            }
         } else {
-            let baseline = try storedManifest(record.beforeDigest)
             plan = RestorePlanner.makePlan(changeID: changeID, baseline: baseline, candidate: current)
         }
 
@@ -445,7 +481,6 @@ extension ProtectionActor {
 
         // 4. Apply. Synchronous, so the actor does not re-enter until it finishes. Archived bytes go straight to
         //    the content store and progress is persisted on every completed step (PRD 5.4).
-        let baseline = try storedManifest(record.beforeDigest)
         let unitRoot = revertUnitRoot(rule: rule, unit: unit, baseline: baseline)
         let progressNow = await clock.now()
         let crashAfterStep = activeFaults.crashAfterStep

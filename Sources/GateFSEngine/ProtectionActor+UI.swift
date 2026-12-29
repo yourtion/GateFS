@@ -136,6 +136,24 @@ public extension ProtectionActor {
             throw GateFSError.invalidArgument("rule has pending changes; accept or revert them first")
         }
 
+        // Monitor rules keep metadata only (PRD 1.3 / 5.1). Leaving monitor needs the baseline bytes in the
+        // content store, otherwise a later revert fails with "baseline object missing".
+        var recaptured: [String: CapturedUnit] = [:]
+        if oldPolicy == .monitor {
+            for (unit, tracker) in trackers[ruleID] ?? [:] {
+                let capturedUnit: CapturedUnit
+                if unitExists(rule: record.rule, unit: unit) {
+                    capturedUnit = try capture(rule: record.rule, unit: unit)
+                } else {
+                    capturedUnit = CapturedUnit(manifest: .empty, contents: [:])
+                }
+                guard capturedUnit.manifest.digest == tracker.baseline.digest else {
+                    throw GateFSError.busy("target changed before the policy switch: \(unit)")
+                }
+                recaptured[unit] = capturedUnit
+            }
+        }
+
         let oldRule = record.rule
         let newRule = Rule(
             id: oldRule.id,
@@ -162,6 +180,9 @@ public extension ProtectionActor {
         )
         let now = await clock.now()
         try store.withTransaction {
+            for (_, capturedUnit) in recaptured {
+                try store.saveManifest(capturedUnit.manifest, contents: capturedUnit.contents)
+            }
             try store.saveRule(newRecord)
             try store.appendEvent(
                 EventRecord(

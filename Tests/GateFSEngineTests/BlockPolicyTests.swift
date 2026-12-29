@@ -363,3 +363,54 @@ private func cleanup(_ dir: TempDir) {
     #expect(!rule.reasons.contains { $0.contains("lock lost") })
     #expect(rule.reasons.contains { $0.contains("rolled back") })
 }
+
+@Test func repair_refusesReleasedBlockLocksInsteadOfTurningGreen() async throws {
+    let dir = try TempDir()
+    defer { cleanup(dir) }
+    try dir.mkdir("cfg")
+    try dir.write("cfg/a.txt", "A")
+    let state = dir.path("state")
+
+    let engine = try await makeEngine(state: state)
+    let status = try await engine.register(path: dir.path("cfg"), kind: .directory, policy: .block)
+    _ = try await engine.releaseLocks(ruleID: status.ruleID)
+    #expect(!writeFails(dir.path("cfg/a.txt")))
+
+    do {
+        _ = try await engine.repair(ruleID: status.ruleID)
+        Issue.record("expected repair to refuse a rule whose locks were released")
+    } catch let error as GateFSError {
+        guard case .ioFailure(let message) = error else {
+            Issue.record("expected ioFailure, got \(error)")
+            return
+        }
+        #expect(message.contains("rolled back"))
+    }
+    let after = try await engine.status()
+    let rule = try #require(after.rules.first { $0.ruleID == status.ruleID })
+    #expect(rule.health == .degraded)
+    #expect(rule.reasons.contains { $0.contains("rolled back") })
+    #expect(!writeFails(dir.path("cfg/a.txt")))
+}
+
+@Test func repair_blockRuleWithLocksRestored_runsAgain() async throws {
+    let dir = try TempDir()
+    defer { cleanup(dir) }
+    try dir.mkdir("cfg")
+    try dir.write("cfg/a.txt", "A")
+    let state = dir.path("state")
+
+    let engine = try await makeEngine(state: state)
+    let status = try await engine.register(path: dir.path("cfg"), kind: .directory, policy: .block)
+    // The flag was cleared (drift) and then set back by the user before Repair.
+    try setFlags(dir.path("cfg/a.txt"), 0)
+    try await engine.reconcile(status.ruleID)
+    let degraded = try await engine.status()
+    #expect(degraded.rules.first { $0.ruleID == status.ruleID }?.health == .degraded)
+    try setFlags(dir.path("cfg/a.txt"), immutableBit)
+
+    let repaired = try await engine.repair(ruleID: status.ruleID)
+    #expect(repaired.health == .running)
+    #expect(repaired.reasons == LockManager.knownLimitations)
+    #expect(writeFails(dir.path("cfg/a.txt")))
+}

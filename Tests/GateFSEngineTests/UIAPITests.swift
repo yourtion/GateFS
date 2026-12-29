@@ -633,3 +633,17 @@ private func eventStreamCollector(
 
     await actor.stopWatching()
 }
+
+@Test func status_carriesRevertDelayOnlyForAutoRevert() async throws {
+    let dir = try TempDir()
+    defer { dir.remove() }
+    try dir.mkdir("a")
+    try dir.mkdir("b")
+    let actor = try await makeActor(dir, clock: ManualClock(start: t0))
+    let autoStatus = try await actor.register(path: dir.path("a"), kind: .directory, policy: .autoRevert(seconds: 45))
+    #expect(autoStatus.revertDelay == 45)
+    _ = try await actor.register(path: dir.path("b"), kind: .directory, policy: .manual)
+    let status = try await actor.status()
+    #expect(status.rules.first { $0.path == dir.path("a") }?.revertDelay == 45)
+    #expect(status.rules.first { $0.path == dir.path("b") }?.revertDelay == nil)
+}
