@@ -31,6 +31,9 @@ struct WaitSpec {
     let added: Int?
     let modified: Int?
     let removed: Int?
+    /// Restricts the wait to one change, so a loop can wait for this round's record and not be released by a
+    /// previous round's record for the same unit.
+    let changeID: UUID?
     let timeout: Int
 }
 
@@ -318,8 +321,17 @@ enum Commands {
             added: try args.int("--added"),
             modified: try args.int("--modified"),
             removed: try args.int("--removed"),
+            changeID: try parseChangeID(args.string("--change")),
             timeout: timeout
         )
+    }
+
+    private static func parseChangeID(_ raw: String?) throws -> UUID? {
+        guard let raw else { return nil }
+        guard let id = UUID(uuidString: raw) else {
+            throw UsageError(message: "invalid --change: \(raw)")
+        }
+        return id
     }
 
     static func parseNoArguments(_ raw: [String], command: String) throws -> Void {
@@ -520,6 +532,7 @@ enum Commands {
     private static func matches(_ change: ChangeSummary, target: ChangeState, spec: WaitSpec) -> Bool {
         guard change.state == target else { return false }
         if let unit = spec.unit, change.unit != unit { return false }
+        if let id = spec.changeID, change.id != id { return false }
         if let added = spec.added, change.added < added { return false }
         if let modified = spec.modified, change.modified < modified { return false }
         if let removed = spec.removed, change.removed < removed { return false }

@@ -128,6 +128,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 ## 6. 故障注入与手动复现
 
 - 单个端到端脚本：`bash Scripts/e2e/06-crash-during-restore-resumes.sh`（其余脚本同理，均在 `Scripts/e2e/`）。
+- `gatefs-lab wait --state <S>` 默认也会被**等待开始前已处于该状态**的记录满足（这是有意的，让已满足的等待立即返回）。因此"写入 → 回滚"循环脚本不能用 `--unit` + `--state reverted` 等本轮回滚：上一轮的记录会让它立即返回，脚本于是在回滚尚未完成时就写入下一轮。循环场景用 `wait --change <id> --state reverted` 等**本轮 change**（id 从 `wait --state pending` 的 JSON 输出取）。e2e 10 原先就有这个竞态，在慢的 CI runner 上表现为第 3 轮 `wait pending` 超时（run 52464838950 之后的 69c91c3 轮）。脚本失败时 trap 会 dump `status`/`changes`/`history`/`events` 与 `daemon.log`，便于从 CI 日志直接定位。
 - lab 故障注入：先 `session="$(.build/debug/gatefs-lab start --clock manual)"` 拿到会话 token；除 `start` / `list` / `--help` 外所有子命令都必须带 `--session <token>`。可用命令：
   - `gatefs-lab --session "$session" fault show`
   - `gatefs-lab --session "$session" fault fail-next-revert "<msg>"`（下一次恢复失败并让规则降级）

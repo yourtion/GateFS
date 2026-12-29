@@ -13,7 +13,7 @@ usage: gatefs-lab <command> [options]
   status [--json] --session <token>
   changes [--json] --session <token>
   diff <changeID> [--json] --session <token>
-  wait --state <ready|pending|conflict|externally-reverted|accepted|reverted> [--unit U] [--added N] [--modified N] [--removed N] [--timeout S] --session <token>
+  wait --state <ready|pending|conflict|externally-reverted|accepted|reverted> [--unit U] [--added N] [--modified N] [--removed N] [--change <id>] [--timeout S] --session <token>
   wait --events <kind> [--timeout S] --session <token>
   accept <changeID> [--generation N] --session <token>
   revert <changeID> [--generation N] --session <token>
