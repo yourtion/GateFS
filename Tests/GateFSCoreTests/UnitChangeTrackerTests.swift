@@ -242,3 +242,66 @@ private let manifestD = manifest("D")
     #expect(tracker.lastOutcome == .reverted)
     #expect(tracker.lastDiff != nil)
 }
+
+@Test func restorePending_setsRevision() throws {
+    var tracker = makeTracker(policy: .autoRevert(seconds: 30), baseline: manifestA)
+    let changeID = UUID()
+    let firstSeen = t0.addingTimeInterval(4)
+    let deadline = t0.addingTimeInterval(34)
+
+    tracker.restorePending(
+        changeID: changeID,
+        generation: 2,
+        candidate: manifestB,
+        firstSeen: firstSeen,
+        deadline: deadline
+    )
+
+    #expect(tracker.changeID == changeID)
+    #expect(tracker.generation == 2)
+    #expect(tracker.candidate == manifestB)
+    #expect(tracker.firstSeen == firstSeen)
+    #expect(tracker.deadline == deadline)
+    #expect(!tracker.isClean)
+    #expect(
+        tracker.revision
+            == Revision(changeID: changeID, generation: 2, manifestDigest: manifestB.digest)
+    )
+}
+
+@Test func restorePending_acceptUsesRestoredRevision() throws {
+    var tracker = makeTracker(policy: .manual, baseline: manifestA)
+    let changeID = UUID()
+    tracker.restorePending(
+        changeID: changeID,
+        generation: 3,
+        candidate: manifestB,
+        firstSeen: t0,
+        deadline: nil
+    )
+    let expected = try #require(tracker.revision)
+
+    let transition = try tracker.accept(expected: expected, currentDigest: manifestB.digest)
+    #expect(transition == .accepted(changeID: changeID))
+    #expect(tracker.isClean)
+    #expect(tracker.baseline == manifestB)
+}
+
+@Test func restorePending_nextEditMergesFromRestoredGeneration() throws {
+    var tracker = makeTracker(policy: .autoRevert(seconds: 30), baseline: manifestA)
+    let changeID = UUID()
+    let deadline = t0.addingTimeInterval(30)
+    tracker.restorePending(
+        changeID: changeID,
+        generation: 4,
+        candidate: manifestB,
+        firstSeen: t0,
+        deadline: deadline
+    )
+
+    let transition = tracker.observe(current: manifestC, at: t0.addingTimeInterval(5))
+    #expect(transition == .merged(changeID: changeID, generation: 5))
+    #expect(tracker.generation == 5)
+    #expect(tracker.firstSeen == t0)
+    #expect(tracker.deadline == deadline)
+}

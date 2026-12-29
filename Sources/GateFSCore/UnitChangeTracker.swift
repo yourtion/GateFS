@@ -108,6 +108,24 @@ public struct UnitChangeTracker: Sendable {
         return .accepted(changeID: pendingID)
     }
 
+    /// Rebuilds a pending change from persisted state after a restart. `candidate` is the manifest recorded for that change, not a fresh scan.
+    /// Precondition: the tracker is clean.
+    public mutating func restorePending(
+        changeID: UUID,
+        generation: UInt64,
+        candidate: Manifest,
+        firstSeen: Date,
+        deadline: Date?
+    ) {
+        precondition(isClean, "restorePending requires a clean tracker")
+        self.changeID = changeID
+        self.generation = generation
+        self.candidate = candidate
+        self.firstSeen = firstSeen
+        self.deadline = deadline
+        self.lastDiff = ManifestDiff.compare(baseline: baseline, candidate: candidate)
+    }
+
     /// The caller restored the baseline on disk (already verified). Closes the pending change.
     public mutating func markReverted() {
         lastOutcome = .reverted
