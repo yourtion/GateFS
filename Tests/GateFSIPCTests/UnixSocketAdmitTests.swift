@@ -166,3 +166,70 @@ private func expectUnauthorized(
     #expect(received)
     await server.stop()
 }
+
+@Test func rejectedPeerDoesNotBlockTheNextConnection() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let socketPath = dir + "/ipc.sock"
+    let admitted = Mutex<Int>(0)
+    let server = UnixSocketServer(path: socketPath)
+    try await server.start(
+        handler: { request, _ in "echo:\(request.command)" },
+        admit: { _ in
+            admitted.withLock { count -> Bool in
+                count += 1
+                return count > 1
+            }
+        }
+    )
+
+    await expectUnauthorized {
+        _ = try await UnixSocketClient.send(
+            IPCRequest(command: "first", arguments: []),
+            to: socketPath,
+            timeout: 5
+        )
+    }
+    let response = try await UnixSocketClient.send(
+        IPCRequest(command: "second", arguments: []),
+        to: socketPath,
+        timeout: 5
+    )
+    #expect(response.ok)
+    #expect(response.output == "echo:second")
+    await server.stop()
+}
+
+@Test func slowHandlerDoesNotDelayAFastConnection() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let socketPath = dir + "/ipc.sock"
+    let server = UnixSocketServer(path: socketPath)
+    try await server.start(
+        handler: { request, _ in
+            if request.command == "slow" {
+                try await Task.sleep(for: .seconds(2))
+            }
+            return "echo:\(request.command)"
+        },
+        admit: { _ in true }
+    )
+
+    // Both connections are accepted up front; the fast one must not queue behind the slow one.
+    var order: [String] = []
+    try await withThrowingTaskGroup(of: String.self) { group in
+        group.addTask {
+            _ = try await UnixSocketClient.send(IPCRequest(command: "slow", arguments: []), to: socketPath, timeout: 10)
+            return "slow"
+        }
+        group.addTask {
+            _ = try await UnixSocketClient.send(IPCRequest(command: "fast", arguments: []), to: socketPath, timeout: 10)
+            return "fast"
+        }
+        for try await which in group {
+            order.append(which)
+        }
+    }
+    #expect(order == ["fast", "slow"])
+    await server.stop()
+}

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import GateFSContracts
 import GateFSLocal
 
@@ -88,6 +89,12 @@ struct AddRuleWizard: View {
                     )
             } else {
                 TextField("Path", text: $path, prompt: Text("~/.agents/skills"))
+            }
+            if !isSnapshot {
+                HStack {
+                    Button("Browse…") { browse() }
+                    Spacer()
+                }
             }
             Picker("Kind", selection: $kind) {
                 Text("Skills root").tag(TargetKind.skillsRoot)
@@ -194,13 +201,28 @@ struct AddRuleWizard: View {
 
     // MARK: - Actions
 
+    private func browse() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        path = url.path
+    }
+
     private func check() {
         checkError = nil
         checkSummary = nil
         preflight = nil
         let stateDirectory = model.service?.stateDirectory ?? AppService.defaultStateDirectory()
+        // Resolve symlinked ancestors (for example /tmp -> /private/tmp) the way Preflight expects, so a
+        // path typed with a symlinked component registers under its real path instead of being rejected.
+        let expanded = (path as NSString).expandingTildeInPath
+        let resolved = PathInspector.realPath(expanded) ?? expanded
+        path = resolved
         do {
-            let result = try Preflight.inspect(path: path, kind: kind, stateDirectory: stateDirectory)
+            let result = try Preflight.inspect(path: resolved, kind: kind, stateDirectory: stateDirectory)
             preflight = result
             checkSummary = summaryText(for: result)
         } catch {

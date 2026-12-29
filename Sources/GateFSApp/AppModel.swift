@@ -188,6 +188,13 @@ final class AppModel {
         await refresh()
     }
 
+    /// PRD 6.1 step 4: after wake or a large wall-clock jump the engine reconciles and re-arms timers,
+    /// turning expired, changed candidates into conflicts.
+    func wake() async {
+        guard let service else { return }
+        await service.engine.handleWake()
+    }
+
     func releaseAllLocks() async {
         errorMessage = nil
         guard let service else {

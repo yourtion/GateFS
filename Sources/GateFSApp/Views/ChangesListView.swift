@@ -8,6 +8,7 @@ struct ChangesListView: View {
     @State private var selection: UUID?
 
     private var changes: [ChangeSummary] { model.snapshot?.pending ?? [] }
+    private var selectedChange: ChangeSummary? { changes.first { $0.id == selection } }
 
     var body: some View {
         Group {
@@ -23,7 +24,7 @@ struct ChangesListView: View {
                     guard let selection else { return }
                     Task { await model.accept(selection) }
                 }
-                .disabled(selection == nil)
+                .disabled(selectedChange?.state != .pending)
                 Button("Restore") {
                     guard let selection else { return }
                     Task { await model.revert(selection) }

@@ -32,6 +32,7 @@ struct ProtectionListView: View {
         .onChange(of: selectedRuleID) { _, id in
             guard let rule = rules.first(where: { $0.ruleID == id }), rule.mode != "block" else { return }
             policyChoice = rule.mode
+            delaySeconds = rule.revertDelay ?? 30
         }
     }
 
@@ -165,7 +166,7 @@ private struct RuleRow: View {
 
     init(rule: RuleStatus) {
         self.rule = rule
-        _expanded = State(initialValue: rule.mode == "block")
+        _expanded = State(initialValue: rule.mode == "block" || rule.health == .degraded)
     }
 
     var body: some View {
@@ -182,10 +183,10 @@ private struct RuleRow: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            if rule.mode == "block" {
+            if !rule.reasons.isEmpty {
                 if isSnapshot {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Limitations").font(.caption).foregroundStyle(.secondary)
+                        Text(rule.mode == "block" ? "Limitations" : "Reasons").font(.caption).foregroundStyle(.secondary)
                         ForEach(rule.reasons, id: \.self) { reason in
                             Text(reason)
                                 .font(.caption)
@@ -193,7 +194,7 @@ private struct RuleRow: View {
                         }
                     }
                 } else {
-                    DisclosureGroup("Limitations", isExpanded: $expanded) {
+                    DisclosureGroup(rule.mode == "block" ? "Limitations" : "Reasons", isExpanded: $expanded) {
                         ForEach(rule.reasons, id: \.self) { reason in
                             Text(reason)
                                 .font(.caption)

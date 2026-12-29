@@ -133,15 +133,17 @@ public actor UnixSocketServer {
         unlink(path)
     }
 
+    /// Drains every pending connection without awaiting, so a slow client never delays the next accept,
+    /// then serves each admitted client in its own task.
     private func acceptPending() async {
         guard listenFD >= 0, let handler else { return }
-        let admit = self.admit
+        var accepted: [(fd: Int32, token: PeerToken?)] = []
         while true {
             let clientFD = accept(listenFD, nil, nil)
             if clientFD < 0 {
                 if errno == EINTR { continue }
                 // EAGAIN / EWOULDBLOCK: the backlog is drained.
-                return
+                break
             }
             // Accepted sockets can inherit O_NONBLOCK; serve() relies on blocking reads.
             let flags = fcntl(clientFD, F_GETFL, 0)
@@ -156,20 +158,32 @@ public actor UnixSocketServer {
                 &noSigPipe,
                 socklen_t(MemoryLayout<Int32>.size)
             )
-
             // Capture the peer identity right after accept, before reading any request bytes.
-            let token = PeerToken.capture(clientFD: clientFD)
-            if let admit, !admit(token) {
-                close(clientFD)
-                return
+            accepted.append((clientFD, PeerToken.capture(clientFD: clientFD)))
+        }
+        if let admit {
+            for (clientFD, token) in accepted {
+                // The production admit resolves a code signature through Security.framework; keep that
+                // synchronous work off the cooperative pool (see offCooperativePool).
+                // The throwing overload is selected because it is the only one that returns a value;
+                // `admit` cannot throw, so the result is always a value.
+                let allowed = (try? await offCooperativePool { admit(token) }) ?? false
+                if allowed {
+                    Task { await self.serve(clientFD, handler: handler, token: token) }
+                } else {
+                    close(clientFD)
+                }
             }
-            await serve(clientFD, handler: handler, token: token)
+        } else {
+            for (clientFD, token) in accepted {
+                Task { await self.serve(clientFD, handler: handler, token: token) }
+            }
         }
     }
 
     /// Reads one request, runs the handler and writes one response. The blocking read and write
-    /// run off the cooperative pool (see `offCooperativePool`); while they wait, the actor is free
-    /// to accept the next connection.
+    /// run off the cooperative pool (see `offCooperativePool`); each connection is served by its own
+    /// task, so while one waits the others proceed.
     private func serve(_ clientFD: Int32, handler: IPCHandler, token: PeerToken?) async {
         defer { close(clientFD) }
         var timeout = timeval(tv_sec: 10, tv_usec: 0)

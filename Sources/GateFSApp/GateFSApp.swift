@@ -123,27 +123,61 @@ struct RootView: View {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Retained for the process lifetime; a deallocated signal source stops firing.
     private var signalSources: [DispatchSourceSignal] = []
+    private var wakeObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         installSignalHandlers()
+        installWakeObservers()
         Task { @MainActor in
             await AppModel.shared.start()
             await NotificationService.shared.requestAuthorization()
         }
     }
 
+    /// PRD 6.1 step 4: after wake or a large wall-clock jump, deadlines may have passed while events were
+    /// missed. The engine reconciles and re-arms its timers.
+    private func installWakeObservers() {
+        let handler: @Sendable (Notification) -> Void = { _ in
+            Task { @MainActor in
+                await AppModel.shared.wake()
+            }
+        }
+        wakeObservers.append(
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main,
+                using: handler
+            )
+        )
+        wakeObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name.NSSystemClockDidChange,
+                object: nil,
+                queue: .main,
+                using: handler
+            )
+        )
+    }
+
     /// SIGTERM/SIGINT (for example `kill`) take the same cleanup path as a normal quit, removing
     /// endpoint.json and stopping the IPC server so a later start does not find a stale endpoint.
+    /// The shutdown is awaited (bounded by a five-second watchdog), matching HeadlessApp.
     private func installSignalHandlers() {
         for sig in [SIGTERM, SIGINT] {
             Darwin.signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
                 MainActor.assumeIsolated {
-                    AppModel.shared.service?.shutdownForExit()
+                    // Same cleanup as a normal quit, but awaited so the IPC socket is unlinked before exit;
+                    // a watchdog keeps a stuck shutdown from ignoring the signal.
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 5) { exit(0) }
+                    Task { @MainActor in
+                        await AppModel.shared.service?.shutdown()
+                        exit(0)
+                    }
                 }
-                exit(0)
             }
             source.resume()
             signalSources.append(source)
