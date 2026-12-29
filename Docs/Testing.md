@@ -93,8 +93,8 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 | 系统版本 | 架构 | Xcode | Swift | 卷格式 | 单元 | e2e | 打包 | 证据来源 |
 |---|---|---|---|---|---|---|---|---|
 | macOS 27.3.1（Build 26C91） | arm64 | 27.3（27C47） | 6.4.4 | APFS | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照） | 本机 2026-12-29 |
-| macOS 27.0.1（26A434，CI `xcode-27`） | arm64 | 27.2（CI Select Xcode 所选的最新正式版；镜像默认 27.1，27.3 为 RC 被排除） | 6.4.2 | APFS（Macintosh HD） | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照，artifact 已上传） | GitHub Actions [run 52453668862](https://github.com/yourtion/GateFS/actions/runs/52453668862)，镜像 20261216.0451.1，2026-12-29 |
-| macOS 26.7.3（25G342，CI `macos-26`） | arm64 | 26.6（SwiftPM 单一 test bundle） | 6.3.3 | APFS（Macintosh HD） | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照，artifact 已上传） | GitHub Actions [run 52453668862](https://github.com/yourtion/GateFS/actions/runs/52453668862)，镜像 20261215.0569.1，2026-12-29 |
+| macOS 27.0.1（26A434，CI `xcode-27`） | arm64 | 27.2（CI Select Xcode 所选的最新正式版；镜像默认 27.1，27.3 为 RC 被排除） | 6.4.2 | APFS（Macintosh HD） | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照，artifact 已上传） | GitHub Actions [run 52475070993](https://github.com/yourtion/GateFS/actions/runs/52475070993)（提交 `35dc60d`，与 [52473734775](https://github.com/yourtion/GateFS/actions/runs/52473734775) 连续两次全绿），镜像 20261216.0451.1，2026-12-29 |
+| macOS 26.7.3（25G342，CI `macos-26`） | arm64 | 26.6（SwiftPM 单一 test bundle） | 6.3.3 | APFS（Macintosh HD） | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照，artifact 已上传） | GitHub Actions [run 52475070993](https://github.com/yourtion/GateFS/actions/runs/52475070993)（提交 `35dc60d`，与 [52473734775](https://github.com/yourtion/GateFS/actions/runs/52473734775) 连续两次全绿），镜像 20261215.0569.1，2026-12-29 |
 | macOS 26.x 实机（用户测试） | 待填 | 待填 | 待填 | 待填 | 未验证 | 未验证 | 未验证 | 用户手动 |
 | macOS 26.0（最低支持版本） | — | — | — | — | 未验证 | 未验证 | 未验证 | 无托管 runner（`macos-26` 镜像为 26.7.3） |
 | macOS 26 / 27 on x86_64 | x86_64 | — | — | — | 未验证 | 未验证 | 未验证 | 不在 CI 矩阵 |
@@ -104,7 +104,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 - `macos-26` runner 跟随最新的 26.x 镜像（当前为 26.7.3），不覆盖 26.0；最低支持版本 26.0 只能靠专用测试机补测，在此之前记为未验证。
 - `xcode-27` 镜像是 macOS 27.0.1 的 VM guest。FSEvents 或文件标志（`uchg` 等）若在该环境表现不同，按失败记录（参考 actions/runner-images#14709）。
 - CI 第 2 步 Environment summary 把 `sw_vers`（含 BuildVersion）、`uname -m`、`xcodebuild -version`、`swift --version`、`diskutil info /` 的卷格式、镜像版本 `${ImageVersion:-unknown}` 和选中的 Xcode 路径同时打印到日志与 `$GITHUB_STEP_SUMMARY`；各 runner 的结果也随 `GateFS-<runner>` artifact 保留。工作流没有 `continue-on-error`，也没有把跳过测试当成通过的路径。
-- 两个 CI 行由 run 52453668862（提交 `f7dbcd6`）的实际结果回填；Swift 版本取自 Environment summary 步骤。
+- 两个 CI 行由 run 52475070993（提交 `35dc60d`）的实际结果回填；Swift 版本取自 Environment summary 步骤。首次全绿是 run 52453668862（`f7dbcd6`）；之后在慢 runner 上暴露并修掉两个只在 3 核环境出现的测试竞态（见第 5 节"协作线程池"与第 6 节 `wait --change`），修复后连续两次全绿。
 - **CI 基础设施的两处事实**（2026-12-29 首次跑通时确认）：① 远程仓库是 SHA-256 对象格式，`actions/checkout`（至 v7.0.1，issue #1843 仍 open）只会用 SHA-1 init 后 fetch，必然失败，工作流改为手动 `git init --object-format=sha256` + 按提交 id 浅 fetch；② 托管 macOS arm64 runner 容量紧张，job 可能在排队约 15 分钟后被取消（`The job was not acquired by Runner of type hosted even after multiple attempts`），这与工作流无关，`gh run rerun <id> --failed` 即可。
 - 两个 runner 都是 3 核，这恰好暴露了本机 8 核从未触发的协作线程池饿死问题（见第 5 节"IPC 的阻塞 I/O"）。
 
