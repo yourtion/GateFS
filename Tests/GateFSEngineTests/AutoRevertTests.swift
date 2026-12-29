@@ -340,12 +340,10 @@ private func appendByte(to path: String) {
 
     let path = dir.path("cfg/w.txt")
     // A tight write loop keeps the file unstable across the scan / plan / apply windows; a 2ms interval
-    // occasionally let the restore win the race and reverted instead of conflicting.
-    let writer = Task {
-        while !Task.isCancelled {
-            appendByte(to: path)
-        }
-    }
+    // occasionally let the restore win the race and reverted instead of conflicting. It runs on its own
+    // thread (see TightLoop) so it cannot park a cooperative-pool thread the actor needs.
+    let writer = TightLoop { appendByte(to: path) }
+    writer.start()
 
     try await actor.advanceClock(bySeconds: 30)
     try await waitUntil {
@@ -355,7 +353,6 @@ private func appendByte(to path: String) {
         }
     }
     writer.cancel()
-    await writer.value
 
     #expect(!contentsEqual(path, "A"))
     let pending = try await actor.pending()

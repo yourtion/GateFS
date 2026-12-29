@@ -304,11 +304,9 @@ private func eventStreamCollector(
     let changeID = try #require(try await actor.pending().first?.id)
 
     let path = dir.path("cfg/w.txt")
-    let writer = Task {
-        while !Task.isCancelled {
-            appendTestByte(to: path)
-        }
-    }
+    // Tight and non-yielding on purpose; TightLoop keeps it off the cooperative pool.
+    let writer = TightLoop { appendTestByte(to: path) }
+    writer.start()
     try await actor.advanceClock(bySeconds: 30)
     try await waitUntil {
         try await actor.history().contains {
@@ -316,7 +314,6 @@ private func eventStreamCollector(
         }
     }
     writer.cancel()
-    await writer.value
 
     try await waitUntil {
         log.all.contains { event in

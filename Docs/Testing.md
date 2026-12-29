@@ -121,7 +121,9 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 - **CLI 信任模型。** App 信任的是 bundle 内**当前** `gatefs` 二进制的 cdhash（`TrustedCLI` 在启动时计算并固定）。在 ad-hoc 签名下，能写入 `GateFS.app/Contents/MacOS/` 的同用户进程可替换该二进制并获得信任。服务端只提供只读命令（`status` / `changes` / `diff` / `text-diff` / `ping`），因此这是防御纵深而非安全边界。
 - **macOS 26.0 最低版本与 x86_64 未验证**（见第 4 节）。
 - **一致性窗口。** 摘要检查与文件替换之间仍存在并发窗口，多文件恢复也没有跨文件原子性（PRD 5.4 已注明）；T04 的过期修订校验只能收窄、不能消除该窗口。
-- **IPC 的阻塞 I/O 必须离开 Swift 协作线程池。** `UnixSocketClient.send` 的同步版本会阻塞调用线程直到响应或超时。在 Swift 并发 Task 里直接调用会占住协作池的线程（每核一个、不可抢占）：GitHub 的 3 核 runner 上，5 个并发的 IPC 测试把池占满，服务端 accept 的 Task 永远排不上，客户端全部 `timedOut`，测试进程随后以 SIGPIPE 终止（CI 第 2 轮；本机 8 核从未触发）。修正后 async 上下文使用 `send` 的 async 重载、服务端 `serve` 的读写，阻塞工作都在 GCD 队列上；同名重载在 async 上下文中由编译器强制选择 async 版本。回归测试 `concurrentSends_allAnswered`（单服务器、16 个并发请求）在修正前可本机复现同样的 SIGPIPE。
+- **任何不让出线程的工作都不能留在 Swift 协作线程池上。** Swift actor 与 Task 共享的协作线程池每核一个线程、不可抢占：一次阻塞的 `read(2)` 或一个没有 `await` 的循环会把线程占住直到结束，同池上的 actor 得不到线程。托管 CI runner 只有 3 核，本机 8 核，所以这类问题只在 CI 上暴露，且与本机行为无关。已遇到两个实例：
+  1. **IPC 的阻塞 socket I/O**（CI 第 2 轮）。`UnixSocketClient.send` 的同步版本在测试的 Task 里直接调用，5 个并发客户端占满 3 线程的池，服务端 accept 的 Task 永远排不上，客户端全部 `timedOut`，测试进程随后以 SIGPIPE 终止。修正：async 上下文使用 `send` 的 async 重载、服务端 `serve` 的读写，阻塞工作都在 GCD 队列上（`offCooperativePool`）；同名重载在 async 上下文中由编译器强制选择 async 版本。回归测试 `concurrentSends_allAnswered`（单服务器、16 个并发请求）。
+  2. **测试里的紧密写循环**（run 52464838950 的 macos-26 偶发失败）。`T08_stillWritingAtDeadlineBecomesConflict` 与 `events_conflictEmitsReason` 为让文件在截止时刻"仍在写"，用 `Task { while … { append } }` 做无 `await` 的循环；两个测试并行时两个 writer 占两个线程，加上测试本身和 `ProtectionActor` 超过 3 线程，两者一起 5 秒超时。循环是故意紧密的（加间隔会让恢复赢得竞争），所以不能靠 `Task.sleep`，而是挪到专用线程（测试辅助 `TightLoop`）。本机实证：8 个 `Task.detached` 紧密循环在 8 核上恰好让 actor 饿死 3 秒以上，8 个 `TightLoop` 线程下 actor 0.02 秒即运行。
 
 ## 6. 故障注入与手动复现
 
