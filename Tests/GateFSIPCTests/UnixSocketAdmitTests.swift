@@ -15,9 +15,12 @@ private func makeTempDirectory() throws -> String {
     return path
 }
 
-private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: SourceLocation = #_sourceLocation) {
+private func expectUnauthorized(
+    _ body: () async throws -> Void,
+    sourceLocation: SourceLocation = #_sourceLocation
+) async {
     do {
-        try body()
+        try await body()
         Issue.record("expected IPCClientError.unauthorized but send succeeded", sourceLocation: sourceLocation)
     } catch let error as IPCClientError {
         #expect(error == .unauthorized, sourceLocation: sourceLocation)
@@ -36,7 +39,7 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
         admit: { _ in true }
     )
 
-    let response = try UnixSocketClient.send(
+    let response = try await UnixSocketClient.send(
         IPCRequest(command: "ping", arguments: []),
         to: socketPath,
         timeout: 5
@@ -56,8 +59,8 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
         admit: { _ in false }
     )
 
-    expectUnauthorized {
-        _ = try UnixSocketClient.send(
+    await expectUnauthorized {
+        _ = try await UnixSocketClient.send(
             IPCRequest(command: "ping", arguments: []),
             to: socketPath,
             timeout: 5
@@ -80,7 +83,7 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
         }
     )
 
-    let response = try UnixSocketClient.send(
+    let response = try await UnixSocketClient.send(
         IPCRequest(command: "ping", arguments: []),
         to: socketPath,
         timeout: 5
@@ -94,6 +97,7 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
 @Test func client_connectMissingSocketThrowsNotRunning() {
     let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).path
     do {
+        // The synchronous overload on purpose: connect fails at once, nothing blocks here.
         _ = try UnixSocketClient.send(
             IPCRequest(command: "ping", arguments: []),
             to: dir + "/missing.sock",
@@ -105,6 +109,37 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
     } catch {
         Issue.record("expected IPCClientError.notRunning, got \(error)")
     }
+}
+
+@Test func concurrentSends_allAnswered() async throws {
+    let dir = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let socketPath = dir + "/ipc.sock"
+    let server = UnixSocketServer(path: socketPath)
+    try await server.start(handler: { request, _ in "echo:\(request.command)" }, admit: { _ in true })
+
+    // More requests in flight than a small hosted runner has cooperative threads. If the client's
+    // blocking read or the server's blocking accept path sat on that pool, every thread would be
+    // parked and no response would ever come back.
+    let count = 16
+    try await withThrowingTaskGroup(of: String.self) { group in
+        for index in 0..<count {
+            group.addTask {
+                let response = try await UnixSocketClient.send(
+                    IPCRequest(command: "c\(index)", arguments: []),
+                    to: socketPath,
+                    timeout: 10
+                )
+                return response.output ?? ""
+            }
+        }
+        var outputs = Set<String>()
+        for try await output in group {
+            outputs.insert(output)
+        }
+        #expect(outputs == Set((0..<count).map { "echo:c\($0)" }))
+    }
+    await server.stop()
 }
 
 @Test func handlerReceivesToken() async throws {
@@ -121,7 +156,7 @@ private func expectUnauthorized(_ body: () throws -> Void, sourceLocation: Sourc
         admit: { _ in true }
     )
 
-    let response = try UnixSocketClient.send(
+    let response = try await UnixSocketClient.send(
         IPCRequest(command: "ping", arguments: []),
         to: socketPath,
         timeout: 5

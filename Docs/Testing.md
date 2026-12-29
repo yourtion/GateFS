@@ -12,8 +12,8 @@
 | 单元 · Store | `swift test`（`Tests/GateFSStoreTests`） | SQLite 封装与事务、状态库（规则/单元/清单/变更/锁/事件）、内容库与文件权限 | 25 个 `@Test` 通过 |
 | 单元 · Local | `swift test`（`Tests/GateFSLocalTests`） | Preflight、扫描与清单、稳定读取、对象身份校验、`chflags` 锁管理、FSEvents 监听 | 53 个 `@Test` 通过 |
 | 单元 · Engine | `swift test`（`Tests/GateFSEngineTests`） | ProtectionActor、自动回滚、恢复执行、可重放恢复、重启恢复、monitor、block 策略（含锁释放幂等）、状态目录锁、UI API / text-diff | 98 个 `@Test` 通过 |
-| 单元 · IPC | `swift test`（`Tests/GateFSIPCTests`） | Unix socket 准入（allow / 拒绝）、对端身份与签名校验 | 9 个 `@Test` 通过 |
-| 单元合计 | `swift test` | 241 个 `@Test` 函数全部通过；`@Test(arguments:)`（`GateFSErrorTests`）在 Swift Testing 摘要中按 1 个测试统计，运行时展开 9 组参数 | 通过（241） |
+| 单元 · IPC | `swift test`（`Tests/GateFSIPCTests`） | Unix socket 准入（allow / 拒绝）、对端身份与签名校验、并发请求不饿死线程池 | 10 个 `@Test` 通过 |
+| 单元合计 | `swift test` | 242 个 `@Test` 函数全部通过；`@Test(arguments:)`（`GateFSErrorTests`）在 Swift Testing 摘要中按 1 个测试统计，运行时展开 9 组参数 | 通过（242） |
 | 端到端 | `bash Scripts/e2e/run-all.sh` | 16 个脚本（`01`–`16`），真实 FSEvents + 手工时钟，`01`–`15` 由 `gatefs-lab` 独立进程驱动，`16` 直接驱动 headless `GateFSApp`；每个脚本以 `PASS <脚本名>` / `OK <脚本名>` 或 `FAIL <脚本名>` 汇报 | 通过（16/16） |
 | 打包冒烟 | `./Scripts/package_app.sh` | release 构建、组装 `GateFS.app`、内嵌 `gatefs` CLI（先签 CLI 后签 App）、`codesign --verify --deep --strict`、快照 ≥ 6 张、headless 服务 + 内嵌 CLI 查询冒烟；无 Developer ID 时走 ad-hoc 分支 | 通过（ad-hoc 分支；快照 7 张） |
 | CI 矩阵 | `.github/workflows/ci.yml` | `macos-26` 与 `xcode-27` 两个 runner 上依次执行 Select Xcode、Environment summary、`swift build`、`swift test`、`run-all.sh`、`package_app.sh`、Snapshot smoke、上传 artifact | 见第 4 节（待 CI 首跑） |
@@ -24,15 +24,15 @@
 $ grep -rc "@Test" Tests/ | awk -F: '{split($1,a,"/"); s[a[2]]+=$2} END {for (k in s) print k, s[k]}' | sort
 GateFSCoreTests 56
 GateFSEngineTests 98
-GateFSIPCTests 9
+GateFSIPCTests 10
 GateFSLocalTests 53
 GateFSStoreTests 25
-# 合计 241
+# 合计 242
 
 $ swift test 2>&1 | grep "Test run with"
 ✔ Test run with 25 tests in 0 suites passed ...
 ✔ Test run with 53 tests in 0 suites passed ...
-✔ Test run with 9 tests in 0 suites passed ...
+✔ Test run with 10 tests in 0 suites passed ...
 ✔ Test run with 98 tests in 0 suites passed ...
 ✔ Test run with 56 tests in 0 suites passed ...
 # SwiftPM 并行执行，摘要顺序为 Store / Local / IPC / Engine / Core
@@ -46,7 +46,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 
 本机结果（2026-12-29）：
 
-- 单元测试：241/241 通过。其中 `GateFSEngineTests/BlockPolicyTests.swift` 的 `releaseLocks_isIdempotent_andReconcileDoesNotCallOwnReleaseADrift` 是卸载演练期间补的回归测试：它暴露并锁定了引擎的两处修正——锁计划不再包含 `phase == "released"` 的记录（此前重复 `release` 会把已释放项再计一次，且 `verify` 会把 GateFS 自己释放的锁误报为 `lock lost` 漂移）；单规则 `releaseLocks(ruleID:)` 释放后与 `releaseAllLocks()` 一样把规则标为 degraded + "lock was rolled back"（此前该规则会在下一次 reconcile 被误判回 running，而文件其实已可写）。
+- 单元测试：242/242 通过。其中 `GateFSEngineTests/BlockPolicyTests.swift` 的 `releaseLocks_isIdempotent_andReconcileDoesNotCallOwnReleaseADrift` 是卸载演练期间补的回归测试：它暴露并锁定了引擎的两处修正——锁计划不再包含 `phase == "released"` 的记录（此前重复 `release` 会把已释放项再计一次，且 `verify` 会把 GateFS 自己释放的锁误报为 `lock lost` 漂移）；单规则 `releaseLocks(ruleID:)` 释放后与 `releaseAllLocks()` 一样把规则标为 degraded + "lock was rolled back"（此前该规则会在下一次 reconcile 被误判回 running，而文件其实已可写）。
 - 端到端：16/16 通过，`run-all.sh` 退出码 0。
 - 打包冒烟：`./Scripts/package_app.sh` 通过，输出 `Ad-hoc signed — runs on this Mac only`，快照为 7 张（`01-protection.png` 到 `07-wizard-verified.png`）。
 
@@ -69,7 +69,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 | T11 | 恢复中途终止、磁盘满：可重放或明确冲突，基线仍可读 | `GateFSEngineTests/ResumableRestoreTests.swift`: `T11_crashAfterFirstStep_resumesAfterRestart`、`T11_progressMismatchAfterCrash_conflicts`；`GateFSEngineTests/RecoveryTests.swift`: `T11_interruptedRestore_treeEqualsBaseline_completesAfterRestart`、`T11_interruptedRestore_treeEqualsCandidate_resumes`、`T11_interruptedRestore_unexpectedTree_conflicts`、`T11_diskFullLeavesBaselineReadableAndDegradesRule` | `06-crash-during-restore-resumes.sh`、`07-disk-full-then-repair.sh` | 通过（自动化） |
 | T12 | monitor 写入后等待多个周期：无恢复，无内容备份 | `GateFSEngineTests/MonitorModeTests.swift`: `T12_monitorRecordsChangesWithoutRestoreOrBackup`、`register_storesManifestButNoContent`、`monitor_newFileAndDeletionAreRecorded` | `09-monitor-records-only.sh` | 通过（自动化） |
 | T13 | block 直接写、原子替换、子目录变更：逐项验证 PRD 5.3 矩阵，解锁不破坏原标志 | `GateFSLocalTests/LockManagerTests.swift`: `apply_setsImmutable_blocksWriteRenameUnlink`、`apply_preservesUserFlags_releaseRestoresThem`、`release_skipsReplacedIdentity`、`verify_detectsClearedFlag_identityChanged_missing`、`directoryLockAlone_doesNotStopChildWrites_perEntryDoes`；`GateFSEngineTests/BlockPolicyTests.swift`: `register_block_directory_locksWholeTree`、`U3_block_file_leavesNeighboursWritable`、`remove_block_releasesOnlyOwnBits`、`reconcile_block_detectsDrift_doesNotRelock`、`releaseLocks_isIdempotent_andReconcileDoesNotCallOwnReleaseADrift`、`releaseAllLocks_thenRemove`；`GateFSLocalTests/PreflightTests.swift`: `symlinkComponentThrowsUnsupported` | `11-block-single-file.sh`、`12-block-directory.sh`、`13-block-preserves-user-flags.sh` | 通过（自动化） |
-| T14 | 正式 CLI 尝试解除或批准：请求无法执行，实验命令不可通向生产实例 | `GateFSIPCTests/UnixSocketAdmitTests.swift`: `admitFalse_clientSeesUnauthorized`、`admitReceivesPeerTokenWithOwnPid`、`client_connectMissingSocketThrowsNotRunning`；`GateFSIPCTests/PeerIdentityTests.swift`: `signature_matchesCodesignOfSelf`、`cdHash_ofUnsignedFileIsNil`、`signature_ofGarbageTokenIsNil` | `14-cli-readonly-against-app.sh` | 通过（自动化） |
+| T14 | 正式 CLI 尝试解除或批准：请求无法执行，实验命令不可通向生产实例 | `GateFSIPCTests/UnixSocketAdmitTests.swift`: `admitFalse_clientSeesUnauthorized`、`admitReceivesPeerTokenWithOwnPid`、`client_connectMissingSocketThrowsNotRunning`；`GateFSIPCTests/PeerIdentityTests.swift`: `signature_matchesCodesignOfSelf`、`cdHash_ofUnsignedFileIsNil`、`signature_ofGarbageTokenIsNil`；`GateFSIPCTests/UnixSocketAdmitTests.swift`: `concurrentSends_allAnswered`（16 个并发请求全部应答） | `14-cli-readonly-against-app.sh` | 通过（自动化） |
 | T15 | 自身写回产生新系统通知：不产生第二组待处理项，外部夹杂写入仍可见 | `GateFSEngineTests/AutoRevertTests.swift`: `T15_selfWriteDoesNotOpenSecondChange` | —（无专门脚本；`10-pause-after-repeated-reverts.sh` 的反复回滚路径间接涉及自身写回） | 通过（自动化） |
 | T16 | 两个服务实例同时启动、通知过期或重复点击：同一状态目录只有一位写入者，一次决定最多生效一次 | `GateFSEngineTests/StateDirectoryLockTests.swift`: `createsDirectoryWith0700AndTakesLock`、`secondLockOnSamePathThrowsServiceUnavailable`、`lockIsRetakenAfterRelease`；过期决定：`GateFSCoreTests/UnitChangeTrackerTests.swift` `T04_staleApprovalFailsAfterObservedEdit`；`GateFSEngineTests/AutoRevertTests.swift` `T04_staleAcceptThrowsRevisionConflict`、`decide_revertWithStaleGenerationThrows` | `15-single-writer.sh` | 通过（自动化） |
 
@@ -92,7 +92,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 
 | 系统版本 | 架构 | Xcode | Swift | 卷格式 | 单元 | e2e | 打包 | 证据来源 |
 |---|---|---|---|---|---|---|---|---|
-| macOS 27.3.1（Build 26C91） | arm64 | 27.3（27C47） | 6.4.4 | APFS | 通过（241） | 通过（16/16） | 通过（ad-hoc，7 张快照） | 本机 2026-12-29 |
+| macOS 27.3.1（Build 26C91） | arm64 | 27.3（27C47） | 6.4.4 | APFS | 通过（242） | 通过（16/16） | 通过（ad-hoc，7 张快照） | 本机 2026-12-29 |
 | macOS 27.0.1（CI `xcode-27`） | arm64 | 27.2（CI Select Xcode 所选的稳定版；镜像默认 27.1） | 待 CI 首跑结果 | APFS | 待 CI 首跑结果 | 待 CI 首跑结果 | 待 CI 首跑结果 | GitHub Actions |
 | macOS 26.7.3（CI `macos-26`） | arm64 | 26.6 | 待 CI 首跑结果 | APFS | 待 CI 首跑结果 | 待 CI 首跑结果 | 待 CI 首跑结果 | GitHub Actions |
 | macOS 26.x 实机（用户测试） | 待填 | 待填 | 待填 | 待填 | 未验证 | 未验证 | 未验证 | 用户手动 |
@@ -119,6 +119,7 @@ $ ./GateFS.app/Contents/MacOS/GateFSApp --snapshot /tmp/snap-check >/dev/null &&
 - **CLI 信任模型。** App 信任的是 bundle 内**当前** `gatefs` 二进制的 cdhash（`TrustedCLI` 在启动时计算并固定）。在 ad-hoc 签名下，能写入 `GateFS.app/Contents/MacOS/` 的同用户进程可替换该二进制并获得信任。服务端只提供只读命令（`status` / `changes` / `diff` / `text-diff` / `ping`），因此这是防御纵深而非安全边界。
 - **macOS 26.0 最低版本与 x86_64 未验证**（见第 4 节）。
 - **一致性窗口。** 摘要检查与文件替换之间仍存在并发窗口，多文件恢复也没有跨文件原子性（PRD 5.4 已注明）；T04 的过期修订校验只能收窄、不能消除该窗口。
+- **IPC 的阻塞 I/O 必须离开 Swift 协作线程池。** `UnixSocketClient.send` 的同步版本会阻塞调用线程直到响应或超时。在 Swift 并发 Task 里直接调用会占住协作池的线程（每核一个、不可抢占）：GitHub 的 3 核 runner 上，5 个并发的 IPC 测试把池占满，服务端 accept 的 Task 永远排不上，客户端全部 `timedOut`，测试进程随后以 SIGPIPE 终止（CI 第 2 轮；本机 8 核从未触发）。修正后 async 上下文使用 `send` 的 async 重载、服务端 `serve` 的读写，阻塞工作都在 GCD 队列上；同名重载在 async 上下文中由编译器强制选择 async 版本。回归测试 `concurrentSends_allAnswered`（单服务器、16 个并发请求）在修正前可本机复现同样的 SIGPIPE。
 
 ## 6. 故障注入与手动复现
 

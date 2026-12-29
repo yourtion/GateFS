@@ -4,6 +4,32 @@ import GateFSContracts
 
 extension IPCErrorInfo: Error {}
 
+/// Runs blocking socket work on a Grand Central Dispatch queue and bridges the result back.
+///
+/// Swift actors and tasks share a cooperative pool with one thread per core and no pre-emption:
+/// a thread blocked in `read(2)` is lost until the call returns. On a 3-core hosted CI runner five
+/// concurrent client sends parked the whole pool, so the server's accept task never ran and every
+/// client timed out. Blocking I/O therefore belongs on a GCD queue, which does pre-empt.
+private func offCooperativePool<T: Sendable>(
+    _ body: @escaping @Sendable () throws -> T
+) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            continuation.resume(with: Result { try body() })
+        }
+    }
+}
+
+/// Non-throwing variant for fire-and-forget writes.
+private func offCooperativePool(_ body: @escaping @Sendable () -> Void) async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            body()
+            continuation.resume()
+        }
+    }
+}
+
 /// Request handler with the accepted peer's audit token (nil when capture failed).
 public typealias IPCHandler = @Sendable (IPCRequest, PeerToken?) async throws -> String
 /// Returns false to drop the connection without a reply.
@@ -141,6 +167,9 @@ public actor UnixSocketServer {
         }
     }
 
+    /// Reads one request, runs the handler and writes one response. The blocking read and write
+    /// run off the cooperative pool (see `offCooperativePool`); while they wait, the actor is free
+    /// to accept the next connection.
     private func serve(_ clientFD: Int32, handler: IPCHandler, token: PeerToken?) async {
         defer { close(clientFD) }
         var timeout = timeval(tv_sec: 10, tv_usec: 0)
@@ -148,7 +177,9 @@ public actor UnixSocketServer {
 
         let response: IPCResponse
         do {
-            guard let frame = try Framing.readMessage(clientFD) else { return }
+            guard let frame = try await offCooperativePool({ try Framing.readMessage(clientFD) }) else {
+                return
+            }
             let request = try Framing.decode(IPCRequest.self, from: frame)
             let output = try await handler(request, token)
             response = IPCResponse(ok: true, output: output, error: nil)
@@ -170,9 +201,9 @@ public actor UnixSocketServer {
         }
 
         if let data = try? Framing.encode(response) {
-            try? Framing.writeAll(clientFD, data)
+            await offCooperativePool { _ = try? Framing.writeAll(clientFD, data) }
         }
-        shutdown(clientFD, SHUT_WR)
+        await offCooperativePool { _ = shutdown(clientFD, SHUT_WR) }
     }
 }
 
@@ -183,7 +214,15 @@ public enum UnixSocketClient {
     /// Throws `IPCClientError.notRunning` when connect fails, `.unauthorized` when the server closes
     /// the connection before sending any byte, `.timedOut` on SO_RCVTIMEO expiry, `.malformed` on
     /// invalid response framing.
+    ///
+    /// This call blocks its thread for up to `timeout` seconds. It is meant for synchronous code
+    /// such as a CLI's `main`; from a Swift concurrency task use the `async` overload, which keeps
+    /// the cooperative thread pool free.
     public static func send(_ request: IPCRequest, to path: String, timeout: TimeInterval = 30) throws -> IPCResponse {
+        try sendBlocking(request, to: path, timeout: timeout)
+    }
+
+    private static func sendBlocking(_ request: IPCRequest, to path: String, timeout: TimeInterval) throws -> IPCResponse {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw IPCClientError.notRunning
@@ -282,5 +321,15 @@ public enum UnixSocketClient {
             throw IPCClientError.malformed
         }
         return Data(buffer)
+    }
+
+    /// `send(_:to:timeout:)` for callers on a Swift concurrency task. Same errors; the blocking
+    /// socket I/O runs on a GCD queue instead of a cooperative-pool thread (see `offCooperativePool`).
+    public static func send(
+        _ request: IPCRequest,
+        to path: String,
+        timeout: TimeInterval = 30
+    ) async throws -> IPCResponse {
+        try await offCooperativePool { try sendBlocking(request, to: path, timeout: timeout) }
     }
 }

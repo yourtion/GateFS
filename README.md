@@ -20,7 +20,7 @@ macOS 26.0 (the minimum deployment target) and Intel Macs are not verified — s
 
 ```sh
 swift build
-swift test                    # 241 tests, Swift Testing
+swift test                    # 242 tests, Swift Testing
 bash Scripts/e2e/run-all.sh   # 16 end-to-end scripts: real FSEvents + manual clock
 ```
 
