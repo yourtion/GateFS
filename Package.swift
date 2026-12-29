@@ -47,7 +47,7 @@ let package = Package(
         // Menu-bar app: owns the engine and serves the CLI.
         .executableTarget(
             name: "GateFSApp",
-            dependencies: ["GateFSContracts", "GateFSCore", "GateFSEngine", "GateFSIPC"]
+            dependencies: ["GateFSContracts", "GateFSCore", "GateFSEngine", "GateFSIPC", "GateFSLocal"]
         ),
         .testTarget(
             name: "GateFSEngineTests",
