@@ -7,13 +7,25 @@ let package = Package(
     products: [
         .library(name: "GateFSContracts", targets: ["GateFSContracts"]),
         .library(name: "GateFSCore", targets: ["GateFSCore"]),
+        .library(name: "GateFSStore", targets: ["GateFSStore"]),
+        .library(name: "GateFSLocal", targets: ["GateFSLocal"]),
     ],
     targets: [
         .target(name: "GateFSContracts"),
         .target(name: "GateFSCore", dependencies: ["GateFSContracts"]),
+        .target(name: "GateFSStore", dependencies: ["GateFSContracts"]),
+        .target(name: "GateFSLocal", dependencies: ["GateFSContracts"]),
         .testTarget(
             name: "GateFSCoreTests",
             dependencies: ["GateFSCore", "GateFSContracts"]
+        ),
+        .testTarget(
+            name: "GateFSStoreTests",
+            dependencies: ["GateFSStore", "GateFSContracts"]
+        ),
+        .testTarget(
+            name: "GateFSLocalTests",
+            dependencies: ["GateFSLocal", "GateFSContracts"]
         ),
     ]
 )
